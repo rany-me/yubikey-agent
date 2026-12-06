@@ -11,11 +11,51 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 
 	"github.com/twpayne/go-pinentry-minimal/pinentry"
 )
 
+// sessionVars are what a graphical pinentry needs to find the session.
+var sessionVars = []string{"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"}
+
+// importSessionEnv fills in the session variables missing from the
+// environment from the systemd user manager's. A user service often starts
+// before the graphical session imports them, and without them pinentry falls
+// back to curses, which fails without a terminal ("Inappropriate ioctl for
+// device"). It runs before each prompt, as the session may start later.
+func importSessionEnv() {
+	missing := false
+	for _, v := range sessionVars {
+		if os.Getenv(v) == "" {
+			missing = true
+		}
+	}
+	if !missing {
+		return
+	}
+	out, err := exec.Command("systemctl", "--user", "show-environment").Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		// Values with special characters are printed $'quoted': skip them.
+		if !ok || v == "" || strings.HasPrefix(v, "$'") {
+			continue
+		}
+		for _, sv := range sessionVars {
+			if k == sv && os.Getenv(k) == "" {
+				os.Setenv(k, v)
+			}
+		}
+	}
+}
+
 func getPIN(serial uint32, retries int, problem string) (string, error) {
+	importSessionEnv()
 	opts := []pinentry.ClientOption{
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
