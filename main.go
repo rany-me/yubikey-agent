@@ -66,10 +66,10 @@ func main() {
 	pinCacheTTL := flag.Duration("pin-cache", 0, "agent: forget the cached PIN after this long (0 keeps it until ssh-add -D)")
 	listFlag := flag.Bool("list", false, "print the SSH public keys stored on the YubiKey")
 	serialFlag := flag.Uint("serial", 0, "only use the YubiKey with this serial number (default: the agent uses all connected YubiKeys, -setup and -list the first one)")
-	algFlag := flag.String("algorithm", "ecdsa-p256", "setup: key algorithm: ed25519 (firmware 5.7+), ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096")
+	algFlag := flag.String("algorithm", "ecdsa-p256", "setup: key algorithm: ed25519 (firmware 5.7+), ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096, mldsa44-ed25519 (hybrid post-quantum, firmware 5.7+), mldsa87-p384 (hybrid post-quantum)")
 	pinPolicyFlag := flag.String("pin-policy", "once", "setup: when the PIN is required: never, once (per session), always (every signature)")
 	touchPolicyFlag := flag.String("touch-policy", "always", "setup: when a touch is required: never, always, cached (valid for 15 seconds)")
-	slotFlag := flag.String("slot", "", "setup: PIV slot to generate the key in: 9a, 9c, 9d, 9e, or retired slots 82-95 (default: 9a if free, else the first free retired slot)")
+	slotFlag := flag.String("slot", "", "setup: PIV slot to generate the key in: 9a, 9c, 9d, 9e, or retired slots 82-95 (default: 9a if free, else the first free retired slot; hybrid keys always default to the first free retired slot)")
 	nameFlag := flag.String("name", "", "setup: a name for the key, shown as the SSH key comment")
 	forceFlag := flag.Bool("force", false, "setup: overwrite an existing key in the slot")
 	flag.Parse()
@@ -136,6 +136,12 @@ func runList() {
 			// Details go in comment lines so the output still works as an
 			// authorized_keys file.
 			fmt.Printf("# %s\n", k.describe())
+			if k.seedErr != nil {
+				// The key can't sign, so it mustn't be put in
+				// authorized_keys files.
+				fmt.Printf("# WARNING: unusable, the agent won't offer it: %v\n", k.seedErr)
+				continue
+			}
 			fmt.Printf("%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.pub))), k.comment)
 		}
 	}

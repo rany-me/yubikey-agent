@@ -381,6 +381,9 @@ func (k *slotKey) describe() string {
 	d := fmt.Sprintf("Slot %s: %s, PIN policy %s, touch policy %s, created %s",
 		k.slot, algorithmName(k.pub), pinPolicyName(k.pinPolicy),
 		touchPolicyName(k.touchPolicy), k.cert.NotBefore.Format("2006-01-02"))
+	if k.hybrid != nil {
+		d += ", post-quantum hybrid"
+	}
 	// Say what made the key: setup records its name and version in the
 	// issuer.
 	// Not isOurs, which accepts any key in 9a.

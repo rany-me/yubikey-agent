@@ -8,12 +8,13 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 	// A slot picked automatically was just found free; an explicit one is
 	// checked here. Either way it's checked again after authenticating.
 	if opts.slot == (piv.Slot{}) {
-		opts.slot = firstFreeSlot(yk)
+		opts.slot = firstFreeSlot(yk, opts.alg.hybrid != nil)
 	} else if slotOccupied(yk, opts.slot) {
 		if !opts.force {
 			log.Printf("‼️  This YubiKey already has a key in slot %s", opts.slot)
@@ -113,11 +114,22 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 		}
 	}
 
-	key := manage(yk)
+	key, pin := manage(yk)
 	// Check the slot again now that we're authenticated, in case something
 	// else wrote to it meanwhile.
 	if !opts.force && slotOccupied(yk, opts.slot) {
 		log.Fatalf("‼️  Slot %s was filled while setting up. Aborting.", opts.slot)
+	}
+
+	if opts.alg.hybrid != nil {
+		// Generating the key replaces whatever is in the slot, so anything
+		// that would stop the rest of a hybrid setup must be found first.
+		if err := hybridPreflight(yk, opts.slot, opts.pinPolicy); err != nil {
+			log.Fatalln("‼️  Can't create a hybrid key here:", err)
+		}
+		if err := checkHybridCertificateSize(opts.alg.hybrid, opts.name, opts.pinPolicy, opts.touchPolicy); err != nil {
+			log.Fatalln("‼️ ", err)
+		}
 	}
 
 	fmt.Println("")
@@ -125,6 +137,8 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 	if opts.alg.alg == piv.AlgorithmRSA3072 || opts.alg.alg == piv.AlgorithmRSA4096 {
 		fmt.Println("⏳ Generating large RSA keys can take a minute.")
 	}
+
+	marked := markSlot(yk, key, opts.slot)
 
 	pub, err := yk.GenerateKey(key, opts.slot, piv.Key{
 		Algorithm:   opts.alg.alg,
@@ -135,44 +149,18 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 		log.Fatalln("Failed to generate key:", err)
 	}
 
-	sshKey, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		log.Fatalln("Failed to generate public key:", err)
-	}
-
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		log.Fatalln("Failed to generate parent key:", err)
-	}
-	parent := &x509.Certificate{
-		Subject: pkix.Name{
-			Organization:       []string{"yubikey-agent"},
-			OrganizationalUnit: []string{Version},
-		},
-		PublicKey: priv.Public(),
-	}
-	template := &x509.Certificate{
-		Subject: pkix.Name{
-			CommonName: commonName(opts.name, sshKey),
-		},
-		NotAfter:     time.Now().AddDate(42, 0, 0),
-		NotBefore:    time.Now(),
-		SerialNumber: randomSerialNumber(),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtraExtensions: []pkix.Extension{
-			policyExtension(opts.pinPolicy, opts.touchPolicy),
-		},
-	}
-	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
-	if err != nil {
-		log.Fatalln("Failed to generate certificate:", err)
-	}
-	cert, err := x509.ParseCertificate(certBytes)
-	if err != nil {
-		log.Fatalln("Failed to parse certificate:", err)
-	}
-	if err := yk.SetCertificate(key, opts.slot, cert); err != nil {
-		log.Fatalln("Failed to store certificate:", err)
+	var sshKey ssh.PublicKey
+	if opts.alg.hybrid != nil {
+		sshKey = setupHybrid(yk, key, pin, opts, pub)
+	} else {
+		sshKey = setupClassic(yk, key, opts, pub)
+		if marked {
+			// A classic key needs no piv-data object. Not removing the
+			// marker is harmless: it only makes the slot look occupied.
+			if err := yk.WriteObject(key, slotDataObject(opts.slot), nil); err != nil {
+				log.Printf("Note: failed to remove the setup marker for slot %s: %v", opts.slot, err)
+			}
+		}
 	}
 
 	fmt.Println("")
@@ -187,19 +175,131 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 	fmt.Println("🔑 Here's your new shiny SSH public key:")
 	fmt.Printf("%s YubiKey #%d PIV Slot %s\n", bytes.TrimSpace(ssh.MarshalAuthorizedKey(sshKey)), serialOf(yk), opts.slot)
 	fmt.Println("")
+	if opts.alg.hybrid != nil {
+		printHybridNotes(opts)
+	}
 	fmt.Println("Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
 	fmt.Println(`set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	fmt.Println("")
 	fmt.Println("💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
 }
 
-func randomSerialNumber() *big.Int {
-	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
+// setupClassic stores the slot certificate for a traditional key.
+func setupClassic(yk *piv.YubiKey, key []byte, opts *setupOptions, pub crypto.PublicKey) ssh.PublicKey {
+	sshKey, err := ssh.NewPublicKey(pub)
 	if err != nil {
-		log.Fatalln("Failed to generate serial number:", err)
+		failAfterGenerate(opts.slot, "Failed to generate public key:", err)
 	}
-	return serialNumber
+	der, err := slotCertificate(pub, commonName(opts.name, sshKey), opts.pinPolicy, opts.touchPolicy)
+	if err != nil {
+		failAfterGenerate(opts.slot, "Failed to generate certificate:", err)
+	}
+	// SetCertificate only uses the raw encoding.
+	if err := yk.SetCertificate(key, opts.slot, &x509.Certificate{Raw: der}); err != nil {
+		failAfterGenerate(opts.slot, "Failed to store certificate:", err)
+	}
+	return sshKey
+}
+
+// setupHybrid completes a hybrid post-quantum key whose traditional half was
+// just generated, in the order piv-hybrid recommends: generate the ML-DSA
+// key, store its seed (sealed unless the PIN policy is "never"), then write
+// the certificate, and finally read everything back.
+func setupHybrid(yk *piv.YubiKey, key []byte, pin string, opts *setupOptions, pub crypto.PublicKey) ssh.PublicKey {
+	alg := opts.alg.hybrid
+
+	// Whether the seed is sealed depends on the PIN policy, so make sure the
+	// YubiKey applied the requested one (it can't be checked before 5.3).
+	if ki, err := yk.KeyInfo(opts.slot); err == nil && ki.PINPolicy != opts.pinPolicy {
+		failAfterGeneratef(opts.slot, "‼️  The YubiKey applied PIN policy %s instead of %s.", pinPolicyName(ki.PINPolicy), pinPolicyName(opts.pinPolicy))
+	}
+
+	sk, err := mldsa.GenerateKey(alg.params)
+	if err != nil {
+		failAfterGenerate(opts.slot, "Failed to generate the ML-DSA key:", err)
+	}
+	hpub := &hybridPublicKey{alg: alg, mldsa: sk.PublicKey(), trad: pub}
+
+	if requiresSealing(opts.pinPolicy) {
+		// The sealing key is read from a PIN-protected object.
+		if err := yk.VerifyPIN(pin); err != nil {
+			failAfterGenerate(opts.slot, "Failed to verify the PIN:", err)
+		}
+	}
+	seed := sk.Bytes()
+	err = storeHybridSeed(yk, key, opts.slot, pub, alg, seed, opts.pinPolicy)
+	clear(seed)
+	if err != nil {
+		failAfterGenerate(opts.slot, "Failed to store the post-quantum private key:", err)
+	}
+
+	der, err := hybridCertificate(pub, alg, hpub.mldsa, commonName(opts.name, hpub), opts.pinPolicy, opts.touchPolicy)
+	if err != nil {
+		failAfterGenerate(opts.slot, "Failed to generate certificate:", err)
+	}
+	// SetCertificate only uses the raw encoding; the certificate is
+	// unsigned, so it isn't parsed into a full x509.Certificate here.
+	if err := yk.SetCertificate(key, opts.slot, &x509.Certificate{Raw: der}); err != nil {
+		failAfterGenerate(opts.slot, "Failed to store certificate:", err)
+	}
+
+	// Read it all back the way the agent will.
+	cert, err := yk.Certificate(opts.slot)
+	if err != nil {
+		failAfterGenerate(opts.slot, "Failed to read back the certificate:", err)
+	}
+	got, err := hybridFromCertificate(cert)
+	if err != nil || got == nil || !bytes.Equal(got.Marshal(), hpub.Marshal()) {
+		failAfterGenerate(opts.slot, "The stored certificate doesn't match the generated key:", err)
+	}
+	if requiresSealing(opts.pinPolicy) {
+		if err := yk.VerifyPIN(pin); err != nil {
+			failAfterGenerate(opts.slot, "Failed to verify the PIN:", err)
+		}
+	}
+	loaded, err := loadHybridKey(yk, opts.slot, got, opts.pinPolicy)
+	if err != nil || !loaded.Equal(sk) {
+		failAfterGenerate(opts.slot, "Failed to read back the post-quantum private key:", err)
+	}
+	return hpub
+}
+
+// markSlot writes a piv-data object bound to no key to the slot's data
+// object, if it has none, before a key is generated. slotOccupied counts it,
+// so if setup is interrupted before the certificate is stored, the slot
+// doesn't look empty, even before firmware 5.3, where a key without a
+// certificate can't be detected. Like a piv-data object left by an earlier
+// key, it applies to no key: a hybrid setup overwrites it with the seed.
+// It reports whether the marker was written.
+func markSlot(yk *piv.YubiKey, key []byte, slot piv.Slot) bool {
+	_, err := yk.ReadObject(slotDataObject(slot))
+	if !errors.Is(err, piv.ErrNotFound) {
+		// Already marked by an existing object, or unreadable: checked
+		// before, by slotOccupied and hybridPreflight.
+		return false
+	}
+	if err := yk.WriteObject(key, slotDataObject(slot), setupMarker()); err != nil {
+		log.Fatalf("Failed to prepare slot %s: %v", slot, err)
+	}
+	return true
+}
+
+// setupMarker is a piv-data object with an all-zero binding and no
+// entries, which matches no key.
+func setupMarker() []byte {
+	return append([]byte(pivDataMagic), make([]byte, 32)...)
+}
+
+// failAfterGenerate exits after a failure that left a newly generated key in
+// slot without a usable certificate. markSlot keeps the slot from looking
+// empty, but the key is useless: say how to replace it.
+func failAfterGenerate(slot piv.Slot, v ...any) {
+	log.Println(v...)
+	log.Fatalf("‼️  Slot %s now holds an unusable key. Replace it with: yubikey-agent -setup -slot %s -force", slot, slot)
+}
+
+func failAfterGeneratef(slot piv.Slot, format string, v ...any) {
+	failAfterGenerate(slot, fmt.Sprintf(format, v...))
 }
 
 // commonName returns the certificate name for a key. The default is
@@ -227,7 +327,7 @@ func isFactoryDefault(yk *piv.YubiKey) bool {
 }
 
 // manage unlocks the YubiKey for key generation and returns its management
-// key:
+// key and the (verified) PIN:
 //
 //   - verify the current PIN, and replace it (and the PUK) if it's the default;
 //   - use the management key stored in PIN-protected metadata if there is one;
@@ -237,9 +337,8 @@ func isFactoryDefault(yk *piv.YubiKey) bool {
 // This handles fresh YubiKeys, ones set up by yubikey-agent, age-plugin-yubikey
 // or "ykman piv access change-management-key --protect", and ones where only
 // the PIN was changed.
-func manage(yk *piv.YubiKey) []byte {
+func manage(yk *piv.YubiKey) (mgmtKey []byte, pin string) {
 	defaultMgmt := isFactoryDefault(yk)
-	var pin string
 	if defaultMgmt {
 		pin = readPassword(fmt.Sprintf("Current PIN (press Enter if it is the default %s): ", piv.DefaultPIN))
 		if pin == "" {
@@ -295,7 +394,7 @@ func manage(yk *piv.YubiKey) []byte {
 			log.Println("or, to wipe all PIV keys and start fresh,")
 			log.Fatalln("use --really-delete-all-piv-keys ⚠️")
 		}
-		return *m.ManagementKey
+		return *m.ManagementKey, pin
 	}
 
 	fmt.Println("🔑 Replacing the default Management Key with a random one, stored on the YubiKey behind the PIN...")
@@ -311,7 +410,7 @@ func manage(yk *piv.YubiKey) []byte {
 		log.Println("‼️  Failed to store the Management Key on the device:", err)
 		log.Fatalf("Write it down to recover: %x", key)
 	}
-	return key
+	return key, pin
 }
 
 func readPassword(prompt string) string {
@@ -347,8 +446,11 @@ func readNewPIN() string {
 // firstFreeSlot returns 9a if it is empty, otherwise the first empty retired
 // slot. 9c, 9d and 9e are left
 // alone as they have specific meanings for other PIV applications.
-func firstFreeSlot(yk *piv.YubiKey) piv.Slot {
-	s, ok := freeSlot(yk)
+//
+// With retiredOnly, as for hybrid keys, 9a is skipped too: those live only
+// in the retired slots, leaving 9a to keys that other PIV software can use.
+func firstFreeSlot(yk *piv.YubiKey, retiredOnly bool) piv.Slot {
+	s, ok := freeSlot(yk, retiredOnly)
 	if !ok {
 		log.Fatalln("‼️  All slots are in use. Use -slot and -force to overwrite one.")
 	}
@@ -357,8 +459,11 @@ func firstFreeSlot(yk *piv.YubiKey) piv.Slot {
 
 // freeSlot is like firstFreeSlot, but reports whether a slot is free instead
 // of exiting.
-func freeSlot(yk *piv.YubiKey) (piv.Slot, bool) {
-	candidates := []piv.Slot{piv.SlotAuthentication}
+func freeSlot(yk *piv.YubiKey, retiredOnly bool) (piv.Slot, bool) {
+	var candidates []piv.Slot
+	if !retiredOnly {
+		candidates = append(candidates, piv.SlotAuthentication)
+	}
 	for _, s := range allSlots {
 		if s.Key >= 0x82 && s.Key <= 0x95 {
 			candidates = append(candidates, s)
@@ -372,11 +477,12 @@ func freeSlot(yk *piv.YubiKey) (piv.Slot, bool) {
 	return piv.Slot{}, false
 }
 
-// slotOccupied reports whether the slot holds a certificate or, on firmware
-// 5.3+, a key without one (e.g. from an interrupted setup). It
-// probes the raw certificate object, so a certificate
-// that doesn't parse still counts, and only a definite "not found" counts as
-// empty: any other error aborts rather than risk overwriting a key.
+// slotOccupied reports whether the slot holds a certificate, a piv-data
+// object, or, on firmware 5.3+, a key without a certificate (e.g. from an
+// interrupted setup). It probes the raw certificate
+// object, so a certificate that doesn't parse still counts, and only a
+// definite "not found" counts as empty: any other error aborts rather than
+// risk overwriting a key.
 func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
 	_, err := yk.ReadObject(slot.Object)
 	if err == nil {
@@ -384,8 +490,112 @@ func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
 	} else if !errors.Is(err, piv.ErrNotFound) {
 		log.Fatalf("Failed to access slot %s: %v", slot, err)
 	}
-	_, err = yk.KeyInfo(slot)
-	return err == nil
+	if _, err := yk.KeyInfo(slot); err == nil {
+		return true
+	}
+	// A piv-data object without a certificate is left by an interrupted
+	// hybrid key setup.
+	_, err = yk.ReadObject(slotDataObject(slot))
+	if err == nil {
+		return true
+	} else if !errors.Is(err, piv.ErrNotFound) {
+		log.Fatalf("Failed to access slot %s: %v", slot, err)
+	}
+	return false
+}
+
+func printHybridNotes(opts *setupOptions) {
+	fmt.Println("🛡️  This is a hybrid post-quantum key: the " + opts.alg.hybrid.name + " signatures combine")
+	fmt.Println("   ML-DSA with a key that never leaves the YubiKey. The ML-DSA seed is stored on")
+	if requiresSealing(opts.pinPolicy) {
+		fmt.Println("   the YubiKey but can be extracted from it, encrypted under a key that needs the PIN.")
+	} else {
+		fmt.Println("   the YubiKey but can be extracted from it, unencrypted (PIN policy \"never\").")
+	}
+	fmt.Println("   Touch does not protect the ML-DSA half.")
+	fmt.Println("")
+	fmt.Println("   Servers and clients need a recent OpenSSH: check with \"ssh -Q key\".")
+	if opts.alg.hybrid == hybridMLDSA87P384 {
+		fmt.Println("   ssh-mldsa87-p384 is not enabled by default yet: add")
+		fmt.Println("       PubkeyAcceptedAlgorithms +ssh-mldsa87-p384")
+		fmt.Println("   to ssh_config and to the server's sshd_config.")
+	}
+	fmt.Println("")
+}
+
+// slotCertificate builds the certificate stored alongside a key in its slot:
+// an unsigned (RFC 9925) certificate whose issuer records the tool and its
+// version, whose subject is the key name, which never expires, and which
+// carries the policies in the Yubico policy extension, followed by extra.
+// It has no key usage extension.
+// It fails if the certificate wouldn't fit in a YubiKey data object.
+func slotCertificate(pub crypto.PublicKey, name string, pp piv.PINPolicy, tp piv.TouchPolicy, extra ...pkix.Extension) ([]byte, error) {
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	// The issuer records the tool and its version and the subject the key
+	// name.
+	issuerDER, err := asn1.Marshal(pkix.Name{
+		Organization:       []string{"yubikey-agent"},
+		OrganizationalUnit: []string{Version},
+	}.ToRDNSequence())
+	if err != nil {
+		return nil, err
+	}
+	subjectDER, err := asn1.Marshal(pkix.Name{CommonName: name}.ToRDNSequence())
+	if err != nil {
+		return nil, err
+	}
+	// Bit 62 is always set, so the serial, and so the certificate, has a
+	// fixed size that checkHybridCertificateSize can predict.
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		return nil, err
+	}
+	serial.SetBit(serial, 62, 1)
+	unsigned := pkix.AlgorithmIdentifier{Algorithm: oidUnsigned}
+	tbs := struct {
+		Version            int `asn1:"explicit,tag:0"`
+		SerialNumber       *big.Int
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Issuer             asn1.RawValue
+		Validity           struct{ NotBefore, NotAfter time.Time }
+		Subject            asn1.RawValue
+		PublicKey          asn1.RawValue
+		Extensions         []pkix.Extension `asn1:"explicit,tag:3"`
+	}{
+		Version:            2,
+		SerialNumber:       serial,
+		SignatureAlgorithm: unsigned,
+		Issuer:             asn1.RawValue{FullBytes: issuerDER},
+		Subject:            asn1.RawValue{FullBytes: subjectDER},
+		PublicKey:          asn1.RawValue{FullBytes: spki},
+		Extensions:         append([]pkix.Extension{policyExtension(pp, tp)}, extra...),
+	}
+	// RFC 5280 "no well-defined expiration date".
+	tbs.Validity.NotBefore = time.Now().UTC().Truncate(time.Second)
+	tbs.Validity.NotAfter = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	tbsDER, err := asn1.Marshal(tbs)
+	if err != nil {
+		return nil, err
+	}
+	der, err := asn1.Marshal(struct {
+		TBS                asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          asn1.BitString
+	}{
+		TBS:                asn1.RawValue{FullBytes: tbsDER},
+		SignatureAlgorithm: unsigned,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(der)+certObjectOverhead > maxCertObject {
+		return nil, fmt.Errorf("the certificate is %d bytes too large to fit on the YubiKey: use a shorter -name",
+			len(der)+certObjectOverhead-maxCertObject)
+	}
+	return der, nil
 }
 
 // isSharingViolation reports whether err is SCARD_E_SHARING_VIOLATION, which
@@ -595,7 +805,9 @@ func askSetupOptions(yk *piv.YubiKey, opts *setupOptions) {
 	if versionAtLeast(v, algorithms["ed25519"].minVersion) && defAlg == "ecdsa-p256" {
 		fmt.Println("💡 This YubiKey supports ed25519, but some older servers only accept ecdsa-p256.")
 	}
-	opts.algName = askValid("Algorithm (ed25519, ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096)", defAlg, func(a string) error {
+	fmt.Println("💡 mldsa44-ed25519 and mldsa87-p384 are hybrid post-quantum keys: they need a recent")
+	fmt.Println("   OpenSSH on both ends, and mldsa87-p384 must be enabled explicitly.")
+	opts.algName = askValid("Algorithm (ed25519, ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096, mldsa44-ed25519, mldsa87-p384)", defAlg, func(a string) error {
 		alg, err := parseAlgorithm(a)
 		if err != nil {
 			return err
@@ -619,7 +831,7 @@ func askSetupOptions(yk *piv.YubiKey, opts *setupOptions) {
 	// With every slot in use there's no default: the user picks one to
 	// overwrite, and confirms below.
 	defSlot := ""
-	if s, ok := freeSlot(yk); ok {
+	if s, ok := freeSlot(yk, opts.alg.hybrid != nil); ok {
 		defSlot = s.String()
 	} else {
 		fmt.Println("⚠️  All slots are in use.")

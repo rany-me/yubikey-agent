@@ -137,16 +137,41 @@ Run without any of the options below, `-setup` asks for each one interactively. 
 yubikey-agent -setup -algorithm ed25519 -pin-policy once -touch-policy cached
 ```
 
-* `-algorithm`: `ed25519` (firmware 5.7+), `ecdsa-p256`, `ecdsa-p384`, `rsa2048`, `rsa3072` or `rsa4096` (the last two need firmware 5.7+).
+* `-algorithm`: `ed25519` (firmware 5.7+), `ecdsa-p256`, `ecdsa-p384`, `rsa2048`, `rsa3072` or `rsa4096` (the last two need firmware 5.7+). There are also two hybrid post-quantum algorithms: `mldsa44-ed25519` (firmware 5.7+) and `mldsa87-p384`. See [below](#post-quantum-hybrid-keys).
 * `-pin-policy`: `never`, `once` (per session, cached by the agent) or `always` (asked for every signature, never cached).
 * `-touch-policy`: `never`, `always` or `cached` (a touch counts for 15 seconds).
-* `-slot`: `9a`, `9c`, `9d`, `9e` or one of the retired slots `82`–`95`. By default, `9a` if it is empty, otherwise the first empty retired slot.
+* `-slot`: `9a`, `9c`, `9d`, `9e` or one of the retired slots `82`–`95`. By default, `9a` if it is empty, otherwise the first empty retired slot. Hybrid keys always default to the first empty retired slot.
 * `-name`: a label stored in the certificate and shown in the key comment. It defaults to `SSH key TAG`, where TAG is the first 4 bytes of the SHA-256 of the public key in hex.
 * `-force`: overwrite a key that is already in the slot (needs `-slot`).
 
 Setup first asks for the current PIN; on a new YubiKey, press Enter to use the factory default. If the PIN is still the default, it makes you choose a new PIN, which also becomes the PUK. It then uses the management key stored on the YubiKey behind the PIN. If the YubiKey still has the default management key, setup replaces it with a random one and stores that instead. Running `-setup` again therefore adds another key, without a reset. It works the same on YubiKeys set up by age-plugin-yubikey or by `ykman piv access change-management-key --protect`.
 
 `-setup` and `-list` wait up to 15 seconds for a YubiKey to be plugged in. If another program holds the YubiKey, they wait a few seconds for it to be released. The agent offers every key yubikey-agent created, plus anything in slot 9a. Keys made by other tools in other slots are not offered, and neither are keys whose certificate doesn't allow signatures, even in slot 9a, so that no key is used for two protocols. `yubikey-agent -list` prints the public keys of every connected YubiKey. Before each key, a comment line gives its slot, algorithm, policies, creation date, and the tool that made it. If several YubiKeys are connected, the agent offers the keys from all of them, each with its own cached PIN. The agent leaves a YubiKey without keys alone until it is plugged in again, so after setting up a new YubiKey, replug it or send the agent a hangup signal. Pass `-serial N` to use only one; for `-setup` and `-list` it picks which YubiKey to use.
+
+### Post-quantum hybrid keys
+
+YubiKeys can't run post-quantum algorithms yet, so yubikey-agent offers hybrid keys as a stopgap. They use OpenSSH's composite signature algorithms:
+
+* `ssh-mldsa44-ed25519`: ML-DSA-44 with Ed25519 (needs YubiKey firmware 5.7+);
+* `ssh-mldsa87-p384`: ML-DSA-87 with ECDSA P-384. OpenSSH only added it in its development branch, and doesn't enable it by default. Add `PubkeyAcceptedAlgorithms +ssh-mldsa87-p384` to `ssh_config` and to the server's `sshd_config`.
+
+Both ends need an OpenSSH that supports the algorithm: check with `ssh -Q key`.
+
+```
+yubikey-agent -setup -algorithm mldsa44-ed25519
+```
+
+The keys are stored as [C2SP piv-hybrid](https://github.com/C2SP/C2SP/blob/deaefb51e21f85c1ba769f423e1fcaf967602b9e/piv-hybrid.md) keys, the same format age-plugin-yubikey uses:
+
+* The Ed25519 or P-384 private key is generated on the YubiKey and never leaves it. It is used with the slot's PIN and touch policies, as usual.
+* The ML-DSA public key is in a critical extension of the slot's certificate. Software that doesn't know the format therefore won't use the traditional key on its own.
+* The ML-DSA seed is stored in a [piv-data](https://github.com/C2SP/C2SP/blob/deaefb51e21f85c1ba769f423e1fcaf967602b9e/piv-data.md) object tied to the slot. With PIN policy `once` or `always` it is encrypted with a key that can only be read with the PIN. With `never` it is stored in plaintext.
+
+This means local security is weaker than for the traditional half. Anyone with the YubiKey and its PIN can extract the ML-DSA seed, and touch doesn't protect it. Against a quantum attacker, a hybrid key is only as strong as that seed. Against everyone else, it's at least as strong as the YubiKey-bound key.
+
+Each signature is made in two steps: the YubiKey signs first, then the agent decrypts the seed and adds the ML-DSA half. The agent checks the seed against the certificate, and verifies every signature before returning it. `-list` warns about, and the agent skips, hybrid keys whose seed is missing.
+
+If hybrid key generation is interrupted, a slot can end up with data but no certificate. To reuse that slot, select it with `-slot` and pass `-force`.
 
 ### Changing PIN and PUK
 

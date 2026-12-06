@@ -62,6 +62,8 @@ var (
 	// oidHybridPublicKey is the piv-hybrid certificate extension holding the
 	// post-quantum SubjectPublicKeyInfo.
 	oidHybridPublicKey = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 64829, 3, 1}
+	// oidUnsigned is id-alg-unsigned from RFC 9925.
+	oidUnsigned = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 6, 36}
 )
 
 const compositePrefix = "CompositeAlgorithmSignatures2025"
@@ -310,6 +312,51 @@ func parseMLDSASeed(der []byte, oid asn1.ObjectIdentifier) ([]byte, error) {
 	return bytes.Clone(seed), nil
 }
 
+// hybridCertificate builds the slot certificate for a hybrid key: a
+// slotCertificate for the traditional key, with the ML-DSA public key in a
+// critical piv-hybrid extension.
+func hybridCertificate(trad crypto.PublicKey, alg *hybridAlgorithm, pq *mldsa.PublicKey, name string, pp piv.PINPolicy, tp piv.TouchPolicy) ([]byte, error) {
+	return slotCertificate(trad, name, pp, tp,
+		pkix.Extension{Id: oidHybridPublicKey, Critical: true, Value: marshalMLDSASPKI(alg.oid, pq.Bytes())})
+}
+
+// checkHybridCertificateSize checks, before anything is generated on the
+// YubiKey, that the certificate for a hybrid key with this name will fit,
+// by building one for throwaway keys of the same types and sizes.
+func checkHybridCertificateSize(alg *hybridAlgorithm, name string, pp piv.PINPolicy, tp piv.TouchPolicy) error {
+	var trad crypto.PublicKey
+	switch alg.pivAlg {
+	case piv.AlgorithmEd25519:
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		trad = pub
+	case piv.AlgorithmEC384:
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			return err
+		}
+		trad = k.Public()
+	default:
+		return fmt.Errorf("unexpected hybrid algorithm %v", alg.pivAlg)
+	}
+	sk, err := mldsa.GenerateKey(alg.params)
+	if err != nil {
+		return err
+	}
+	hpub := &hybridPublicKey{alg: alg, mldsa: sk.PublicKey(), trad: trad}
+	_, err = hybridCertificate(trad, alg, hpub.mldsa, commonName(name, hpub), pp, tp)
+	return err
+}
+
+// A YubiKey data object holds at most 3052 bytes. SetCertificate wraps the
+// certificate in 70 82 xx xx ... 71 01 00 fe 00.
+const (
+	maxCertObject      = 3052
+	certObjectOverhead = 4 + 3 + 2
+)
+
 // hybridFromCertificate returns the hybrid public key described by cert, nil
 // if cert isn't a piv-hybrid certificate, or an error if it is one we can't
 // use.
@@ -453,4 +500,32 @@ func hasHybridSeed(yk *piv.YubiKey, slot piv.Slot, trad crypto.PublicKey) bool {
 		return true
 	}
 	return d.entry(hybridEntry) != nil
+}
+
+// hybridPreflight checks, before any key is generated, that a hybrid key can
+// be completed in slot: the slot's data object must not belong to another
+// application, and if the seed will be sealed, the Iris object must be able
+// to hold the sealing key. The PIN must have been verified on this connection.
+func hybridPreflight(yk *piv.YubiKey, slot piv.Slot, pp piv.PINPolicy) error {
+	b, err := yk.ReadObject(slotDataObject(slot))
+	switch {
+	case errors.Is(err, piv.ErrNotFound):
+	case err != nil:
+		return fmt.Errorf("reading slot data object: %w", err)
+	case !bytes.HasPrefix(b, []byte(pivDataMagic)):
+		return errForeignPIVData
+	}
+	if requiresSealing(pp) {
+		b, err := yk.ReadObject(irisObject)
+		switch {
+		case errors.Is(err, piv.ErrNotFound):
+		case err != nil:
+			return fmt.Errorf("reading sealing key: %w", err)
+		default:
+			if _, _, err := parseIris(b); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
