@@ -173,13 +173,37 @@ type slotKey struct {
 }
 
 // policies fills in the key's policies, preferring the YubiKey's own metadata
-// (firmware 5.3+) over what the certificate records.
-func (k *slotKey) policies(yk *piv.YubiKey) {
-	if ki, err := yk.KeyInfo(k.slot); err == nil {
+// (firmware 5.3+), then what the certificate records, then an attestation.
+//
+// ki and kiErr are the result of yk.KeyInfo(k.slot), queried once by the
+// caller.
+func (k *slotKey) policies(yk *piv.YubiKey, ki piv.KeyInfo, kiErr error) {
+	if kiErr == nil {
 		k.pinPolicy, k.touchPolicy = ki.PINPolicy, ki.TouchPolicy
 		return
 	}
 	k.pinPolicy, k.touchPolicy = certPolicy(k.cert)
+	if k.pinPolicy != 0 && k.touchPolicy != 0 {
+		return
+	}
+	// Last resort: ask the YubiKey to attest the slot, which records the
+	// policies. This only works for keys generated on the device.
+	ac, err := yk.AttestationCertificate()
+	if err != nil {
+		return
+	}
+	sc, err := yk.Attest(k.slot)
+	if err != nil {
+		return
+	}
+	if a, err := piv.Verify(ac, sc); err == nil {
+		if k.pinPolicy == 0 {
+			k.pinPolicy = a.PINPolicy
+		}
+		if k.touchPolicy == 0 {
+			k.touchPolicy = a.TouchPolicy
+		}
+	}
 }
 
 // isOurs reports whether cert was created by yubikey-agent -setup. Keys made
@@ -243,7 +267,10 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 		// On firmware 5.3+ the YubiKey reports the slot's public key. If the
 		// certificate disagrees (e.g. the key was regenerated without updating
 		// the certificate), offering it would only produce bad signatures.
-		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
+		// One GET METADATA per slot serves both this check and the
+		// policies: listing runs on every reconnection.
+		ki, kiErr := yk.KeyInfo(slot)
+		if kiErr == nil && ki.PublicKey != nil {
 			if eq, ok := ki.PublicKey.(interface{ Equal(crypto.PublicKey) bool }); ok && !eq.Equal(cert.PublicKey) {
 				log.Printf("Skipping slot %s: certificate does not match the key in the slot", slot)
 				continue
@@ -258,7 +285,7 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 			comment += " (" + cn + ")"
 		}
 		k := slotKey{slot: slot, pub: pk, comment: comment, cert: cert}
-		k.policies(yk)
+		k.policies(yk, ki, kiErr)
 		keys = append(keys, k)
 	}
 	return keys, nil
