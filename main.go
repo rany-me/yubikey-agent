@@ -748,7 +748,9 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			// A slow operation on a key that never needs a touch isn't
 			// waiting for one.
 			if k.touchPolicy != piv.TouchPolicyNever {
-				showNotification(fmt.Sprintf("Waiting for YubiKey #%d touch...", k.dev.serial))
+				dismiss := showNotification(fmt.Sprintf("Waiting for YubiKey #%d touch...", k.dev.serial))
+				<-ctx.Done()
+				dismiss()
 			}
 		}()
 
@@ -834,16 +836,70 @@ func (a *Agent) signHybridKey(k deviceKey, data []byte) (*ssh.Signature, error) 
 	return signHybrid(k.hybrid, trad, loadSeed, data)
 }
 
-func showNotification(message string) {
+// terminalNotifier returns the path of terminal-notifier, if installed.
+// Unlike osascript, it can remove the notifications it shows. launchd
+// agents get a minimal PATH, so Homebrew's prefixes are also tried.
+func terminalNotifier() string {
+	if p, err := exec.LookPath("terminal-notifier"); err == nil {
+		return p
+	}
+	for _, p := range []string{"/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// notificationExpiry bounds how long a notification stays up where it can't
+// be removed, so desktops that keep them (like GNOME) don't pile them up.
+const notificationExpiry = 15 * time.Second
+
+// showNotification shows message and returns a function that removes it,
+// where possible, once it's no longer relevant.
+func showNotification(message string) (dismiss func()) {
 	switch runtime.GOOS {
 	case "darwin":
+		if tn := terminalNotifier(); tn != "" {
+			const group = "yubikey-agent-touch"
+			if exec.Command(tn, "-title", "yubikey-agent", "-message", message, "-group", group).Run() == nil {
+				return func() { exec.Command(tn, "-remove", group).Run() }
+			}
+		}
 		message = strings.ReplaceAll(message, `\`, `\\`)
 		message = strings.ReplaceAll(message, `"`, `\"`)
 		appleScript := `display notification "%s" with title "yubikey-agent"`
 		exec.Command("osascript", "-e", fmt.Sprintf(appleScript, message)).Run()
 	case "linux":
-		exec.Command("notify-send", "-i", "dialog-password", "yubikey-agent", message).Run()
+		expire := fmt.Sprintf("--expire-time=%d", notificationExpiry.Milliseconds())
+		// With --wait, notify-send stays running while the notification is
+		// up, and closes it when interrupted.
+		cmd := exec.Command("notify-send", "-i", "dialog-password", expire, "--wait", "yubikey-agent", message)
+		if cmd.Start() != nil {
+			return func() {}
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				// Likely a libnotify too old for --wait: show it plainly.
+				exec.Command("notify-send", "-i", "dialog-password", expire, "yubikey-agent", message).Run()
+			}
+			return func() {}
+		case <-time.After(500 * time.Millisecond):
+		}
+		return func() {
+			cmd.Process.Signal(os.Interrupt)
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				cmd.Process.Kill()
+				<-done
+			}
+		}
 	}
+	return func() {}
 }
 
 func (a *Agent) Extension(extensionType string, contents []byte) ([]byte, error) {
