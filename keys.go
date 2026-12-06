@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -238,4 +239,64 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 		keys = append(keys, k)
 	}
 	return keys, nil
+}
+
+func pinPolicyName(p piv.PINPolicy) string {
+	switch p {
+	case piv.PINPolicyNever:
+		return "never"
+	case piv.PINPolicyOnce:
+		return "once"
+	case piv.PINPolicyAlways:
+		return "always"
+	case piv.PINPolicyMatchOnce:
+		return "match-once"
+	case piv.PINPolicyMatchAlways:
+		return "match-always"
+	}
+	return "unknown"
+}
+
+func touchPolicyName(p piv.TouchPolicy) string {
+	switch p {
+	case piv.TouchPolicyNever:
+		return "never"
+	case piv.TouchPolicyAlways:
+		return "always"
+	case piv.TouchPolicyCached:
+		return "cached"
+	}
+	return "unknown"
+}
+
+// algorithmName describes the key's algorithm, e.g. "ecdsa-p256".
+func algorithmName(pub ssh.PublicKey) string {
+	switch k := pub.(ssh.CryptoPublicKey).CryptoPublicKey().(type) {
+	case ed25519.PublicKey:
+		return "ed25519"
+	case *ecdsa.PublicKey:
+		return "ecdsa-" + strings.ToLower(strings.ReplaceAll(k.Curve.Params().Name, "-", ""))
+	case *rsa.PublicKey:
+		return fmt.Sprintf("rsa%d", k.N.BitLen())
+	}
+	return pub.Type()
+}
+
+// describe returns a one-line summary of the key for -list.
+func (k *slotKey) describe() string {
+	d := fmt.Sprintf("Slot %s: %s, PIN policy %s, touch policy %s, created %s",
+		k.slot, algorithmName(k.pub), pinPolicyName(k.pinPolicy),
+		touchPolicyName(k.touchPolicy), k.cert.NotBefore.Format("2006-01-02"))
+	// Say what made the key: setup records its name and version in the
+	// issuer.
+	// Not isOurs, which accepts any key in 9a.
+	if slices.Contains(k.cert.Issuer.Organization, "yubikey-agent") {
+		d += " by yubikey-agent"
+		if ou := k.cert.Issuer.OrganizationalUnit; len(ou) > 0 && ou[0] != "" {
+			d += " " + ou[0]
+		}
+	} else {
+		d += " by another tool (" + k.cert.Subject.String() + ")"
+	}
+	return d
 }

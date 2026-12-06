@@ -115,6 +115,9 @@ func runList() {
 		log.Fatalln("No SSH keys found on this YubiKey. Run yubikey-agent -setup.")
 	}
 	for _, k := range keys {
+		// Details go in comment lines so the output still works as an
+		// authorized_keys file.
+		fmt.Printf("# %s\n", k.describe())
 		fmt.Printf("%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.pub))), k.comment)
 	}
 }
