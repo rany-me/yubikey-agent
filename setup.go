@@ -115,6 +115,7 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 	}
 
 	key, pin := manage(yk)
+	ensureCHUID(yk, key)
 	// Check the slot again now that we're authenticated, in case something
 	// else wrote to it meanwhile.
 	if !opts.force && slotOccupied(yk, opts.slot) {
@@ -596,6 +597,43 @@ func slotCertificate(pub crypto.PublicKey, name string, pp piv.PINPolicy, tp piv
 			len(der)+certObjectOverhead-maxCertObject)
 	}
 	return der, nil
+}
+
+// chuidObject is the Card Holder Unique Identifier data object.
+const chuidObject = 0x5fc102
+
+// ensureCHUID writes a CHUID if the YubiKey has none, as ykman does when it
+// generates a key. Some PIV software (like macOS CryptoTokenKit, and so
+// Secretive) ignores a card without one. An existing CHUID is never
+// replaced, as it may pair the card with a computer.
+func ensureCHUID(yk *piv.YubiKey, mgmtKey []byte) {
+	if _, err := yk.ReadObject(chuidObject); !errors.Is(err, piv.ErrNotFound) {
+		return
+	}
+	chuid, err := newCHUID()
+	if err != nil {
+		log.Printf("Note: failed to generate a CHUID: %v", err)
+		return
+	}
+	if err := yk.WriteObject(mgmtKey, chuidObject, chuid); err != nil {
+		log.Printf("Note: failed to set a CHUID: %v", err)
+	}
+}
+
+// newCHUID returns a CHUID like ykman's: the FASC-N it uses, a random GUID,
+// an expiration date, and an empty signature and error detection code.
+func newCHUID() ([]byte, error) {
+	fascn, _ := hex.DecodeString("d4e739da739ced39ce739d836858210842108421c84210c3eb")
+	guid := make([]byte, 16)
+	if _, err := rand.Read(guid); err != nil {
+		return nil, err
+	}
+	b := append([]byte{0x30, byte(len(fascn))}, fascn...)
+	b = append(b, 0x34, byte(len(guid)))
+	b = append(b, guid...)
+	b = append(b, 0x35, 8)
+	b = append(b, "20300101"...)
+	return append(b, 0x3e, 0x00, 0xfe, 0x00), nil
 }
 
 // isSharingViolation reports whether err is SCARD_E_SHARING_VIOLATION, which
