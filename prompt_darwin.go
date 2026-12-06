@@ -17,6 +17,8 @@ import (
 var scriptTemplate = template.Must(template.New("script").Parse(`
 var app = Application.currentApplication()
 app.includeStandardAdditions = true
+// Bring the dialog to the front, so the PIN can be typed right away.
+app.activate()
 app.displayDialog(
 	{{ if .Problem }}{{ printf "%q" .Problem }} + "\n\n" + {{ end }}"YubiKey serial number: {{ .Serial }} " +
 	"({{ .Tries }} tries remaining)\n\n" +
