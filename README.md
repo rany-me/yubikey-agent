@@ -130,9 +130,9 @@ yubikey-agent -setup -algorithm ed25519 -pin-policy once -touch-policy cached
 * `-algorithm`: `ed25519` (firmware 5.7+), `ecdsa-p256`, `ecdsa-p384`, `rsa2048`, `rsa3072` or `rsa4096` (the last two need firmware 5.7+).
 * `-pin-policy`: `never`, `once` (per session, cached by the agent) or `always` (asked for every signature, never cached).
 * `-touch-policy`: `never`, `always` or `cached` (a touch counts for 15 seconds).
-* `-slot`: `9a`, `9c`, `9d`, `9e` or one of the retired slots `82`–`95`.
+* `-slot`: `9a`, `9c`, `9d`, `9e` or one of the retired slots `82`–`95`. By default, `9a` if it is empty, otherwise the first empty retired slot.
 * `-name`: a label stored in the certificate and shown in the key comment. It defaults to `SSH key TAG`, where TAG is the first 4 bytes of the SHA-256 of the public key in hex.
-* `-force`: overwrite a key that is already in the slot.
+* `-force`: overwrite a key that is already in the slot (needs `-slot`).
 
 Running `-setup` again on a YubiKey that is already set up adds another key. It asks for the PIN and unlocks the stored management key, without a reset. The agent offers every key yubikey-agent created, plus anything in slot 9a. Keys made by other tools in other slots are not offered, and neither are keys whose certificate doesn't allow signatures, even in slot 9a, so that no key is used for two protocols. `yubikey-agent -list` prints the public keys. If you have more than one YubiKey, `-serial N` picks one.
 

@@ -64,7 +64,7 @@ func main() {
 	algFlag := flag.String("algorithm", "ecdsa-p256", "setup: key algorithm: ed25519 (firmware 5.7+), ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096")
 	pinPolicyFlag := flag.String("pin-policy", "once", "setup: when the PIN is required: never, once (per session), always (every signature)")
 	touchPolicyFlag := flag.String("touch-policy", "always", "setup: when a touch is required: never, always, cached (valid for 15 seconds)")
-	slotFlag := flag.String("slot", "9a", "setup: PIV slot to generate the key in: 9a, 9c, 9d, 9e, or retired slots 82-95")
+	slotFlag := flag.String("slot", "", "setup: PIV slot to generate the key in: 9a, 9c, 9d, 9e, or retired slots 82-95 (default: 9a if free, else the first free retired slot)")
 	nameFlag := flag.String("name", "", "setup: a name for the key, shown as the SSH key comment")
 	forceFlag := flag.Bool("force", false, "setup: overwrite an existing key in the slot")
 	flag.Parse()

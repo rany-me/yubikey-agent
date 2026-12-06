@@ -90,7 +90,11 @@ func parseSetupOptions(alg, pinPolicy, touchPolicy, slot, name string, force boo
 	if o.touchPolicy, err = parseTouchPolicy(touchPolicy); err != nil {
 		return nil, err
 	}
-	if o.slot, err = parseSlot(slot); err != nil {
+	if slot == "" {
+		if force {
+			return nil, errors.New("-force requires an explicit -slot")
+		}
+	} else if o.slot, err = parseSlot(slot); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -102,7 +106,11 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 			opts.algName, opts.alg.minVersion.Major, opts.alg.minVersion.Minor, v.Major, v.Minor, v.Patch)
 	}
 
-	if _, err := yk.Certificate(opts.slot); err == nil {
+	// A slot picked automatically was just found free; an explicit one is
+	// checked here.
+	if opts.slot == (piv.Slot{}) {
+		opts.slot = firstFreeSlot(yk)
+	} else if slotOccupied(yk, opts.slot) {
 		if !opts.force {
 			log.Printf("‼️  This YubiKey already has a key in slot %s", opts.slot)
 			log.Println("")
@@ -110,8 +118,6 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 			log.Println("If you want to wipe all PIV keys and start fresh,")
 			log.Fatalln("use --really-delete-all-piv-keys ⚠️")
 		}
-	} else if !errors.Is(err, piv.ErrNotFound) {
-		log.Fatalf("Failed to access slot %s: %v", opts.slot, err)
 	}
 
 	var key []byte
@@ -313,4 +319,39 @@ func provision(yk *piv.YubiKey) []byte {
 		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
 	}
 	return key
+}
+
+// firstFreeSlot returns 9a if it is empty, otherwise the first empty retired
+// slot. 9c, 9d and 9e are left
+// alone as they have specific meanings for other PIV applications.
+func firstFreeSlot(yk *piv.YubiKey) piv.Slot {
+	candidates := []piv.Slot{piv.SlotAuthentication}
+	for _, s := range allSlots {
+		if s.Key >= 0x82 && s.Key <= 0x95 {
+			candidates = append(candidates, s)
+		}
+	}
+	for _, s := range candidates {
+		if !slotOccupied(yk, s) {
+			return s
+		}
+	}
+	log.Fatalln("‼️  All slots are in use. Use -slot and -force to overwrite one.")
+	return piv.Slot{}
+}
+
+// slotOccupied reports whether the slot holds a certificate or, on firmware
+// 5.3+, a key without one (e.g. from an interrupted setup). It
+// probes the raw certificate object, so a certificate
+// that doesn't parse still counts, and only a definite "not found" counts as
+// empty: any other error aborts rather than risk overwriting a key.
+func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
+	_, err := yk.ReadObject(slot.Object)
+	if err == nil {
+		return true
+	} else if !errors.Is(err, piv.ErrNotFound) {
+		log.Fatalf("Failed to access slot %s: %v", slot, err)
+	}
+	_, err = yk.KeyInfo(slot)
+	return err == nil
 }
