@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -212,6 +213,13 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 		if errors.Is(err, piv.ErrNotFound) {
 			continue
 		} else if err != nil {
+			// If the object itself reads fine, the certificate is just one
+			// we can't parse (e.g. a legacy UniversalString name): skip
+			// that slot without hiding the others.
+			if _, rerr := yk.ReadObject(slot.Object); rerr == nil {
+				log.Printf("Skipping slot %s: unreadable certificate: %v", slot, err)
+				continue
+			}
 			return nil, fmt.Errorf("could not read slot %s: %w", slot, err)
 		}
 		if !isOurs(slot, cert.Issuer.Organization) {
@@ -225,6 +233,21 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 		case *ecdsa.PublicKey, *rsa.PublicKey, ed25519.PublicKey:
 		default:
 			continue
+		}
+		// Ignore certificates with critical extensions we don't understand,
+		// so a key made for another purpose by a newer tool isn't misused.
+		if len(cert.UnhandledCriticalExtensions) > 0 {
+			log.Printf("Skipping slot %s: certificate has unknown critical extensions", slot)
+			continue
+		}
+		// On firmware 5.3+ the YubiKey reports the slot's public key. If the
+		// certificate disagrees (e.g. the key was regenerated without updating
+		// the certificate), offering it would only produce bad signatures.
+		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
+			if eq, ok := ki.PublicKey.(interface{ Equal(crypto.PublicKey) bool }); ok && !eq.Equal(cert.PublicKey) {
+				log.Printf("Skipping slot %s: certificate does not match the key in the slot", slot)
+				continue
+			}
 		}
 		pk, err := ssh.NewPublicKey(cert.PublicKey)
 		if err != nil {
