@@ -51,6 +51,8 @@ func main() {
 	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
+	releaseAfter := flag.Duration("release-after", 5*time.Second, "agent: release the YubiKey after it has been idle this long, so other applications can use it (0 holds it until SIGHUP)")
+	pinCacheTTL := flag.Duration("pin-cache", 0, "agent: forget the cached PIN after this long (0 keeps it until ssh-add -D)")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -70,24 +72,24 @@ func main() {
 			flag.Usage()
 			os.Exit(1)
 		}
-		runAgent(*socketPath)
+		runAgent(*socketPath, *releaseAfter, *pinCacheTTL)
 	}
 }
 
-func runAgent(socketPath string) {
+func runAgent(socketPath string, releaseAfter, pinCacheTTL time.Duration) {
 	if terminal.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
 		log.Println("Consider using the launchd or systemd services.")
 	}
 
-	a := &Agent{}
+	a := &Agent{releaseAfter: releaseAfter, pinCacheTTL: pinCacheTTL}
 
-	c := make(chan os.Signal)
+	c := make(chan os.Signal, 1)
 	signal.Notify(c, syscall.SIGHUP)
 	go func() {
 		for range c {
-			a.Close()
+			a.Release()
 		}
 	}()
 
@@ -122,6 +124,18 @@ type Agent struct {
 	yk     *piv.YubiKey
 	serial uint32
 
+	// releaseAfter is how long the YubiKey may sit idle before the agent drops
+	// its transaction, letting gpg-agent, ykman and others use the key.
+	releaseAfter time.Duration
+	releaseTimer *time.Timer
+
+	// The PIN is cached in memory so that reconnecting after a release does
+	// not prompt the user again. It is cleared on ssh-add -D, a
+	// failed operation, or after pinCacheTTL (if non-zero).
+	pin         string
+	pinCachedAt time.Time
+	pinCacheTTL time.Duration
+
 	// touchNotification is armed by Sign to show a notification if waiting for
 	// more than a few seconds for the touch operation. It is paused and reset
 	// by getPIN so it won't fire while waiting for the PIN.
@@ -145,6 +159,9 @@ func healthy(yk *piv.YubiKey) bool {
 }
 
 func (a *Agent) ensureYK() error {
+	if a.releaseTimer != nil {
+		a.releaseTimer.Stop()
+	}
 	if a.yk == nil || !healthy(a.yk) {
 		if a.yk != nil {
 			log.Println("Reconnecting to the YubiKey...")
@@ -161,17 +178,37 @@ func (a *Agent) ensureYK() error {
 	return nil
 }
 
-func (a *Agent) maybeReleaseYK() {
-	// On macOS, YubiKey 5s persist the PIN cache even across sessions (and even
-	// processes), so we can release the lock on the key, to let other
-	// applications like age-plugin-yubikey use it.
-	if runtime.GOOS != "darwin" || a.yk.Version().Major < 5 {
+// scheduleRelease arranges for the YubiKey transaction to be dropped once the
+// key has been idle for releaseAfter. Must be called with a.mu held.
+func (a *Agent) scheduleRelease() {
+	if a.yk == nil || a.releaseAfter <= 0 {
+		return
+	}
+	if a.releaseTimer != nil {
+		a.releaseTimer.Stop()
+	}
+	a.releaseTimer = time.AfterFunc(a.releaseAfter, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.releaseYK()
+	})
+}
+
+// releaseYK closes the YubiKey handle, keeping the cached PIN. Must be called
+// with a.mu held.
+func (a *Agent) releaseYK() {
+	if a.yk == nil {
 		return
 	}
 	if err := a.yk.Close(); err != nil {
-		log.Println("Failed to automatically release YubiKey lock:", err)
+		log.Println("Failed to release YubiKey:", err)
 	}
 	a.yk = nil
+}
+
+func (a *Agent) forgetPIN() {
+	a.pin = ""
+	a.pinCachedAt = time.Time{}
 }
 
 func (a *Agent) connectToYK() (*piv.YubiKey, error) {
@@ -204,11 +241,28 @@ func openYK() (yk *piv.YubiKey, err error) {
 	return
 }
 
+// Release closes the YubiKey right away but, unlike Close, keeps the cached
+// PIN, so other applications can use the YubiKey without the next signature
+// asking for the PIN again. It is triggered by SIGHUP.
+func (a *Agent) Release() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.releaseTimer != nil {
+		a.releaseTimer.Stop()
+	}
+	a.releaseYK()
+	return nil
+}
+
 func (a *Agent) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	log.Println("Dropping YubiKey transaction and cached PIN...")
+	if a.releaseTimer != nil {
+		a.releaseTimer.Stop()
+	}
+	a.forgetPIN()
 	if a.yk != nil {
-		log.Println("Received HUP, dropping YubiKey transaction...")
 		err := a.yk.Close()
 		a.yk = nil
 		return err
@@ -217,11 +271,22 @@ func (a *Agent) Close() error {
 }
 
 func (a *Agent) getPIN() (string, error) {
+	if a.pin != "" {
+		if a.pinCacheTTL <= 0 || time.Since(a.pinCachedAt) < a.pinCacheTTL {
+			return a.pin, nil
+		}
+		a.forgetPIN()
+	}
 	if a.touchNotification != nil && a.touchNotification.Stop() {
 		defer a.touchNotification.Reset(5 * time.Second)
 	}
 	r, _ := a.yk.Retries()
-	return getPIN(a.serial, r)
+	pin, err := getPIN(a.serial, r)
+	if err != nil {
+		return "", err
+	}
+	a.pin, a.pinCachedAt = pin, time.Now()
+	return pin, nil
 }
 
 func (a *Agent) List() ([]*agent.Key, error) {
@@ -230,7 +295,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	defer a.maybeReleaseYK()
+	defer a.scheduleRelease()
 
 	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
 	if err != nil {
@@ -267,7 +332,7 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	defer a.maybeReleaseYK()
+	defer a.scheduleRelease()
 
 	return a.signers()
 }
@@ -302,7 +367,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err := a.ensureYK(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	defer a.maybeReleaseYK()
+	defer a.scheduleRelease()
 
 	signers, err := a.signers()
 	if err != nil {
@@ -336,8 +401,21 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
 			alg = ssh.SigAlgoRSASHA2512
 		}
-		// TODO: maybe retry if the PIN is not correct?
-		return s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
+		sig, err := s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
+		if err != nil {
+			// Reset the connection, so the next attempt starts clean. Only
+			// forget the cached PIN if the YubiKey rejected it (e.g. it was
+			// changed with ykman), so the next attempt prompts instead of
+			// burning retries: a cancelled dialog or a timeout say nothing
+			// about the PIN.
+			var authErr piv.AuthErr
+			if errors.As(err, &authErr) {
+				log.Printf("YubiKey rejected the PIN (%d tries remaining), forgetting it", authErr.Retries)
+				a.forgetPIN()
+			}
+			a.releaseYK()
+		}
+		return sig, err
 	}
 	return nil, fmt.Errorf("no private keys match the requested public key")
 }

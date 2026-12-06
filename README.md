@@ -102,17 +102,22 @@ Host *
     IdentityAgent /usr/local/var/run/yubikey-agent.sock
 ```
 
-### Conflicts with `gpg-agent` and Yubikey Manager
+### Coexisting with `gpg-agent` and Yubikey Manager
 
-`yubikey-agent` takes a persistent transaction so the YubiKey will cache the PIN after first use. Unfortunately, this makes the YubiKey PIV and PGP applets unavailable to any other applications, like `gpg-agent` and Yubikey Manager. Our upstream [is investigating solutions to this annoyance](https://github.com/go-piv/piv-go/issues/47).
+`yubikey-agent` only holds the YubiKey while it is using it. After an operation, it releases the key once it has been idle for 5 seconds. Until then, `gpg-agent`, Yubikey Manager and other applications can't use the PIV and PGP applets. To avoid asking for the PIN every time it reconnects, the agent keeps the PIN in memory.
 
-If you need `yubikey-agent` to release its lock on the YubiKey, send it a hangup signal or use `ssh-add`'s "delete all identities" flag. Likewise, you might have to kill `gpg-agent` after use for it to release its own lock.
+You can tune this behavior with these flags:
+
+* `-release-after DURATION` sets how long the key can be idle before it is released. The default is `5s`. `0` keeps the old behavior of holding the key until you tell the agent to release it.
+* `-pin-cache DURATION` makes the agent forget the PIN after the given time. The default is `0`, which keeps the PIN until you clear it.
+
+To release the key right away, send the agent a hangup signal (`killall -HUP yubikey-agent`). It keeps the cached PIN, so tools that send it to free the YubiKey don't make you enter the PIN again. To also clear the cached PIN, use `ssh-add`'s "delete all identities" flag:
 
 ```
 ssh-add -D
 ```
 
-This does not affect the FIDO2 functionality.
+If an operation fails, the agent forgets the cached PIN. That way, a PIN you changed with another tool won't use up your retries.
 
 ### Changing PIN and PUK
 
