@@ -315,12 +315,15 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		a.touchNotification = time.NewTimer(5 * time.Second)
+		// The goroutine uses its own copy: the field may be replaced by the
+		// next Sign before the goroutine reads it.
+		t := time.NewTimer(5 * time.Second)
+		a.touchNotification = t
 		go func() {
 			select {
-			case <-a.touchNotification.C:
+			case <-t.C:
 			case <-ctx.Done():
-				a.touchNotification.Stop()
+				t.Stop()
 				return
 			}
 			showNotification("Waiting for YubiKey touch...")
