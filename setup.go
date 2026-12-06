@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"os"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/go-piv/piv-go/v2/piv"
@@ -42,14 +43,6 @@ func init() {
 		return
 	}
 	Version = "(unknown version)"
-}
-
-func connectForSetup() *piv.YubiKey {
-	yk, err := openYK()
-	if err != nil {
-		log.Fatalln("Failed to connect to the YubiKey:", err)
-	}
-	return yk
 }
 
 func runReset(yk *piv.YubiKey) {
@@ -107,7 +100,7 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 	}
 
 	// A slot picked automatically was just found free; an explicit one is
-	// checked here.
+	// checked here. Either way it's checked again after authenticating.
 	if opts.slot == (piv.Slot{}) {
 		opts.slot = firstFreeSlot(yk)
 	} else if slotOccupied(yk, opts.slot) {
@@ -120,11 +113,11 @@ func runSetup(yk *piv.YubiKey, opts *setupOptions) {
 		}
 	}
 
-	var key []byte
-	if isFactoryDefault(yk) {
-		key = provision(yk)
-	} else {
-		key = unlockProvisioned(yk)
+	key := manage(yk)
+	// Check the slot again now that we're authenticated, in case something
+	// else wrote to it meanwhile.
+	if !opts.force && slotOccupied(yk, opts.slot) {
+		log.Fatalf("‼️  Slot %s was filled while setting up. Aborting.", opts.slot)
 	}
 
 	fmt.Println("")
@@ -233,98 +226,138 @@ func isFactoryDefault(yk *piv.YubiKey) bool {
 	return yk.AuthenticateManagementKey(piv.DefaultManagementKey) == nil
 }
 
-// unlockProvisioned retrieves the management key that a previous setup stored
-// in PIN-protected metadata, so additional keys can be generated without a
-// reset.
-func unlockProvisioned(yk *piv.YubiKey) []byte {
-	fmt.Println("🔓 This YubiKey is already set up. Enter its PIN to add a key.")
-	fmt.Print("PIN: ")
-	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
-	if err != nil {
-		log.Fatalln("Failed to read PIN:", err)
+// manage unlocks the YubiKey for key generation and returns its management
+// key:
+//
+//   - verify the current PIN, and replace it (and the PUK) if it's the default;
+//   - use the management key stored in PIN-protected metadata if there is one;
+//   - otherwise, if the management key is the default, replace it with a
+//     random one and store that in PIN-protected metadata.
+//
+// This handles fresh YubiKeys, ones set up by yubikey-agent, age-plugin-yubikey
+// or "ykman piv access change-management-key --protect", and ones where only
+// the PIN was changed.
+func manage(yk *piv.YubiKey) []byte {
+	defaultMgmt := isFactoryDefault(yk)
+	var pin string
+	if defaultMgmt {
+		pin = readPassword(fmt.Sprintf("Current PIN (press Enter if it is the default %s): ", piv.DefaultPIN))
+		if pin == "" {
+			pin = piv.DefaultPIN
+		}
+	} else {
+		fmt.Println("🔓 This YubiKey is already set up. Enter its PIN to add a key.")
+		pin = readPassword("PIN: ")
 	}
-	m, err := yk.Metadata(string(pin))
-	if err != nil {
-		log.Fatalln("Failed to unlock the YubiKey:", err)
-	}
-	if m.ManagementKey == nil {
-		log.Println("‼️  The Management Key is not stored on the device")
-		log.Println("")
-		log.Println("This YubiKey was not set up by yubikey-agent (or ykman's")
-		log.Println("--protect option). If you want to wipe all PIV keys and")
-		log.Fatalln("start fresh, use --really-delete-all-piv-keys ⚠️")
-	}
-	return *m.ManagementKey
-}
-
-// provision sets a random management key (stored in PIN-protected metadata)
-// and a new PIN/PUK on a factory-default YubiKey, returning the management key.
-func provision(yk *piv.YubiKey) []byte {
-	fmt.Println("🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
-	fmt.Println("❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
-	fmt.Println("")
-	fmt.Print("Choose a new PIN/PUK: ")
-	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
-	if err != nil {
-		log.Fatalln("Failed to read PIN:", err)
-	}
-	if len(pin) < 6 || len(pin) > 8 {
-		log.Fatalln("The PIN needs to be 6-8 characters.")
-	}
-	fmt.Print("Repeat PIN/PUK: ")
-	repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
-	if err != nil {
-		log.Fatalln("Failed to read PIN:", err)
-	} else if !bytes.Equal(repeat, pin) {
-		log.Fatalln("PINs don't match!")
+	if err := yk.VerifyPIN(pin); err != nil {
+		var authErr piv.AuthErr
+		if errors.As(err, &authErr) {
+			log.Fatalf("‼️  Wrong PIN (%d tries remaining).", authErr.Retries)
+		}
+		log.Fatalln("Failed to verify the PIN:", err)
 	}
 
+	if pin == piv.DefaultPIN {
+		fmt.Println("")
+		fmt.Println("⚠️  This YubiKey still uses the default PIN. Choose a new PIN, which is also used as the PUK.")
+		puk := readPassword(fmt.Sprintf("Current PUK (press Enter if it is the default %s): ", piv.DefaultPUK))
+		if puk == "" {
+			puk = piv.DefaultPUK
+		}
+		newPIN := readNewPIN()
+		// PUK first: if it's wrong, nothing has changed yet.
+		if err := yk.SetPUK(puk, newPIN); err != nil {
+			var authErr piv.AuthErr
+			if errors.As(err, &authErr) {
+				log.Fatalf("‼️  Wrong PUK (%d tries remaining).", authErr.Retries)
+			}
+			log.Fatalln("Failed to change the PUK:", err)
+		}
+		if err := yk.SetPIN(pin, newPIN); err != nil {
+			log.Println("Failed to change the PIN:", err)
+			// Otherwise the next run would suggest the default PUK, and a
+			// wrong guess costs one of its tries.
+			log.Fatalln("‼️  The PUK was already changed to the new PIN, but the PIN is still the default. When asked for the current PUK next time, enter the new PIN.")
+		}
+		pin = newPIN
+	}
+
+	if !defaultMgmt {
+		m, err := yk.Metadata(pin)
+		if err != nil {
+			log.Fatalln("Failed to read the protected metadata:", err)
+		}
+		if m.ManagementKey == nil {
+			log.Println("‼️  This YubiKey uses a custom Management Key that is not")
+			log.Println("stored on the device, which yubikey-agent can't use.")
+			log.Println("")
+			log.Println("Store it with \"ykman piv access change-management-key --protect\",")
+			log.Println("or, to wipe all PIV keys and start fresh,")
+			log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		}
+		return *m.ManagementKey
+	}
+
+	fmt.Println("🔑 Replacing the default Management Key with a random one, stored on the YubiKey behind the PIN...")
+	// 24 bytes is TDES on old firmware and AES-192 from 5.4 on.
 	key := make([]byte, 24)
 	if _, err := rand.Read(key); err != nil {
 		log.Fatal(err)
 	}
 	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
-		log.Println("‼️  The default Management Key did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		log.Fatalln("Failed to change the Management Key:", err)
 	}
-	if err := yk.SetMetadata(key, &piv.Metadata{
-		ManagementKey: &key,
-	}); err != nil {
-		log.Fatalln("Failed to store the Management Key on the device:", err)
-	}
-	if err := yk.SetPIN(piv.DefaultPIN, string(pin)); err != nil {
-		log.Println("‼️  The default PIN did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
-	}
-	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
-		log.Println("‼️  The default PUK did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+	if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
+		log.Println("‼️  Failed to store the Management Key on the device:", err)
+		log.Fatalf("Write it down to recover: %x", key)
 	}
 	return key
+}
+
+func readPassword(prompt string) string {
+	fmt.Print(prompt)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Print("\n")
+	if err != nil {
+		log.Fatalln("Failed to read input:", err)
+	}
+	return string(b)
+}
+
+// readNewPIN asks for a new PIN/PUK twice, asking again until it is valid.
+func readNewPIN() string {
+	fmt.Println("🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
+	fmt.Println("❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+	fmt.Println("")
+	for {
+		pin := readPassword("Choose a new PIN/PUK: ")
+		switch {
+		case len(pin) < 6 || len(pin) > 8:
+			fmt.Println("The PIN needs to be 6-8 bytes (letters other than A-Z count as several).")
+		case pin == piv.DefaultPIN || pin == piv.DefaultPUK:
+			fmt.Println("The PIN can't be the factory default.")
+		case readPassword("Repeat PIN/PUK: ") != pin:
+			fmt.Println("PINs don't match!")
+		default:
+			return pin
+		}
+	}
 }
 
 // firstFreeSlot returns 9a if it is empty, otherwise the first empty retired
 // slot. 9c, 9d and 9e are left
 // alone as they have specific meanings for other PIV applications.
 func firstFreeSlot(yk *piv.YubiKey) piv.Slot {
+	s, ok := freeSlot(yk)
+	if !ok {
+		log.Fatalln("‼️  All slots are in use. Use -slot and -force to overwrite one.")
+	}
+	return s
+}
+
+// freeSlot is like firstFreeSlot, but reports whether a slot is free instead
+// of exiting.
+func freeSlot(yk *piv.YubiKey) (piv.Slot, bool) {
 	candidates := []piv.Slot{piv.SlotAuthentication}
 	for _, s := range allSlots {
 		if s.Key >= 0x82 && s.Key <= 0x95 {
@@ -333,11 +366,10 @@ func firstFreeSlot(yk *piv.YubiKey) piv.Slot {
 	}
 	for _, s := range candidates {
 		if !slotOccupied(yk, s) {
-			return s
+			return s, true
 		}
 	}
-	log.Fatalln("‼️  All slots are in use. Use -slot and -force to overwrite one.")
-	return piv.Slot{}
+	return piv.Slot{}, false
 }
 
 // slotOccupied reports whether the slot holds a certificate or, on firmware
@@ -354,4 +386,259 @@ func slotOccupied(yk *piv.YubiKey, slot piv.Slot) bool {
 	}
 	_, err = yk.KeyInfo(slot)
 	return err == nil
+}
+
+// isSharingViolation reports whether err is SCARD_E_SHARING_VIOLATION, which
+// means another process (scdaemon, another yubikey-agent, ...) holds the
+// YubiKey exclusively.
+func isSharingViolation(err error) bool {
+	return piv.IsSharingViolation(err)
+}
+
+// releaseWait is how long openCard waits for a busy YubiKey to be released
+// on its own: a bit more than the agent's default -release-after.
+const releaseWait = 6 * time.Second
+
+// openCard opens a reader. If another process holds the YubiKey, it waits
+// for the YubiKey to be released (yubikey-agent does so after a few idle
+// seconds).
+//
+// Only readers named like YubiKeys get this treatment: another busy smart
+// card is not a reason to wait.
+func openCard(card string) (*piv.YubiKey, error) {
+	yk, err := piv.Open(card)
+	if !looksLikeYubiKey(card) {
+		return yk, err
+	}
+	if isSharingViolation(err) {
+		fmt.Fprintln(os.Stderr, "⏳ The YubiKey is in use, waiting for it to be released...")
+		for deadline := time.Now().Add(releaseWait); isSharingViolation(err) && time.Now().Before(deadline); {
+			time.Sleep(250 * time.Millisecond)
+			yk, err = piv.Open(card)
+		}
+	}
+	return yk, err
+}
+
+// looksLikeYubiKey reports whether a reader name is a YubiKey's, such as
+// "Yubico YubiKey OTP+FIDO+CCID 00 00".
+func looksLikeYubiKey(card string) bool {
+	card = strings.ToLower(card)
+	return strings.Contains(card, "yubikey") || strings.Contains(card, "yubico")
+}
+
+// ykRef is a YubiKey opened by -setup or -list. Keeping it open avoids
+// opening the reader again, which could mean waiting for the agent a second
+// time.
+type ykRef struct {
+	card   string
+	serial uint32
+	yk     *piv.YubiKey
+}
+
+// listYubiKeys opens the connected YubiKeys, skipping readers that aren't
+// YubiKeys. A YubiKey that can't be opened is reported but skipped. The
+// caller must close them.
+func listYubiKeys() []ykRef {
+	cards, err := piv.Cards()
+	if err != nil {
+		log.Fatalln("Failed to list smart cards:", err)
+	}
+	var refs []ykRef
+	for _, card := range cards {
+		yk, err := openCard(card)
+		if isSharingViolation(err) {
+			log.Printf("⚠️  %s is in use by another application.", card)
+			continue
+		} else if err != nil {
+			continue
+		}
+		s, _ := yk.Serial()
+		refs = append(refs, ykRef{card, s, yk})
+	}
+	return refs
+}
+
+// waitForYubiKeys opens the connected YubiKeys (only the one matching
+// -serial, if set), waiting up to 15 seconds for one to be plugged in. The
+// caller must close them.
+func waitForYubiKeys() []ykRef {
+	deadline := time.Now().Add(15 * time.Second)
+	asked := false
+	for {
+		var refs []ykRef
+		for _, r := range listYubiKeys() {
+			if selectedSerial == 0 || r.serial == selectedSerial {
+				refs = append(refs, r)
+			} else {
+				r.yk.Close()
+			}
+		}
+		if len(refs) > 0 {
+			return refs
+		}
+		if time.Now().After(deadline) {
+			log.Fatalln("‼️  Timed out waiting for a YubiKey.")
+		}
+		if !asked {
+			if selectedSerial != 0 {
+				fmt.Fprintf(os.Stderr, "🔌 Insert YubiKey #%d...\n", selectedSerial)
+			} else {
+				fmt.Fprintln(os.Stderr, "🔌 Insert a YubiKey...")
+			}
+			asked = true
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// connectForSetup opens the YubiKey for -setup. If several are connected,
+// -serial must say which one, or, if interactive, the user is asked.
+func connectForSetup(interactive bool) *piv.YubiKey {
+	refs := waitForYubiKeys()
+	chosen := 0
+	if len(refs) > 1 {
+		if !interactive {
+			var serials []string
+			for _, r := range refs {
+				serials = append(serials, fmt.Sprintf("#%d", r.serial))
+				r.yk.Close()
+			}
+			log.Fatalf("‼️  Several YubiKeys are connected (%s). Pick one with -serial.", strings.Join(serials, ", "))
+		}
+		chosen = chooseYubiKey(refs)
+	}
+	for i, r := range refs {
+		if i != chosen {
+			r.yk.Close()
+		}
+	}
+	return refs[chosen].yk
+}
+
+// readLine reads a line from standard input one byte at a time. A buffered
+// reader could hold on to input meant for a later term.ReadPassword, which
+// reads the terminal directly, such as several pasted lines.
+func readLine() (string, error) {
+	var line []byte
+	b := make([]byte, 1)
+	for {
+		n, err := os.Stdin.Read(b)
+		if n == 1 {
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+			line = append(line, b[0])
+		}
+		if err != nil {
+			return string(line), err
+		}
+	}
+}
+
+// ask prints question with the default in brackets and returns the answer,
+// or def if the user just presses Enter.
+func ask(question, def string) string {
+	if def != "" {
+		fmt.Printf("%s [%s]: ", question, def)
+	} else {
+		fmt.Printf("%s: ", question)
+	}
+	line, err := readLine()
+	if err != nil {
+		log.Fatalln("Failed to read answer:", err)
+	}
+	if line = strings.TrimSpace(line); line == "" {
+		return def
+	}
+	return line
+}
+
+// askValid repeats ask until parse accepts the answer.
+func askValid(question, def string, parse func(string) error) string {
+	for {
+		a := ask(question, def)
+		if err := parse(a); err != nil {
+			fmt.Println("  ", err)
+			continue
+		}
+		return a
+	}
+}
+
+// chooseYubiKey asks which of several connected YubiKeys to use and returns
+// its index.
+func chooseYubiKey(refs []ykRef) int {
+	fmt.Println("🔌 Several YubiKeys are connected:")
+	for i, r := range refs {
+		fmt.Printf("  %d) YubiKey #%d\n", i+1, r.serial)
+	}
+	var idx int
+	askValid("Which one", "1", func(a string) error {
+		if _, err := fmt.Sscan(a, &idx); err != nil || idx < 1 || idx > len(refs) {
+			return fmt.Errorf("enter a number between 1 and %d", len(refs))
+		}
+		return nil
+	})
+	return idx - 1
+}
+
+// askSetupOptions fills in opts interactively, using the current values as
+// defaults.
+func askSetupOptions(yk *piv.YubiKey, opts *setupOptions) {
+	v := yk.Version()
+	fmt.Printf("🔧 Setting up YubiKey #%d (firmware %d.%d.%d). Press Enter to accept the defaults.\n",
+		serialOf(yk), v.Major, v.Minor, v.Patch)
+	fmt.Println("")
+
+	defAlg := opts.algName
+	if versionAtLeast(v, algorithms["ed25519"].minVersion) && defAlg == "ecdsa-p256" {
+		fmt.Println("💡 This YubiKey supports ed25519, but some older servers only accept ecdsa-p256.")
+	}
+	opts.algName = askValid("Algorithm (ed25519, ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096)", defAlg, func(a string) error {
+		alg, err := parseAlgorithm(a)
+		if err != nil {
+			return err
+		}
+		if !versionAtLeast(v, alg.minVersion) {
+			return fmt.Errorf("%s needs firmware %d.%d or later", a, alg.minVersion.Major, alg.minVersion.Minor)
+		}
+		opts.alg = alg
+		return nil
+	})
+
+	opts.pinPolicy, _ = parsePINPolicy(askValid("PIN policy (never, once, always)", pinPolicyName(opts.pinPolicy), func(a string) error {
+		_, err := parsePINPolicy(a)
+		return err
+	}))
+	opts.touchPolicy, _ = parseTouchPolicy(askValid("Touch policy (never, always, cached)", touchPolicyName(opts.touchPolicy), func(a string) error {
+		_, err := parseTouchPolicy(a)
+		return err
+	}))
+
+	// With every slot in use there's no default: the user picks one to
+	// overwrite, and confirms below.
+	defSlot := ""
+	if s, ok := freeSlot(yk); ok {
+		defSlot = s.String()
+	} else {
+		fmt.Println("⚠️  All slots are in use.")
+	}
+	slot := askValid("Slot (9a, 9c, 9d, 9e, 82-95)", defSlot, func(a string) error {
+		s, err := parseSlot(a)
+		if err != nil {
+			return err
+		}
+		opts.slot = s
+		return nil
+	})
+	if slotOccupied(yk, opts.slot) {
+		if strings.ToLower(ask(fmt.Sprintf("⚠️  Slot %s already has a key. Overwrite it? Type \"yes\"", slot), "")) != "yes" {
+			log.Fatalln("Aborting...")
+		}
+		opts.force = true
+	}
+
+	opts.name = ask("Name (leave empty for \"SSH key <tag>\")", opts.name)
+	fmt.Println("")
 }

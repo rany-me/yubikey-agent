@@ -15,8 +15,8 @@ import (
 	"github.com/twpayne/go-pinentry-minimal/pinentry"
 )
 
-func getPIN(serial uint32, retries int) (string, error) {
-	client, err := pinentry.NewClient(
+func getPIN(serial uint32, retries int, problem string) (string, error) {
+	opts := []pinentry.ClientOption{
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
 		pinentry.WithTitle("yubikey-agent PIN Prompt"),
@@ -26,7 +26,14 @@ func getPIN(serial uint32, retries int) (string, error) {
 		// https://gist.github.com/mdeguzis/05d1f284f931223624834788da045c65#file-info-pinentry-L324
 		pinentry.WithOption(pinentry.OptionAllowExternalPasswordCache),
 		pinentry.WithKeyInfo(fmt.Sprintf("--yubikey-id-%d", serial)),
-	)
+	}
+	if problem != "" {
+		// pinentry doesn't read its cache when an error is set, so the user
+		// is asked even if the cache holds the rejected PIN, and a PIN that
+		// is accepted replaces the cached one.
+		opts = append(opts, pinentry.WithError(problem))
+	}
+	client, err := pinentry.NewClient(opts...)
 	if err != nil {
 		return "", err
 	}

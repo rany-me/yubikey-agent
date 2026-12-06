@@ -30,6 +30,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/terminal"
+	"golang.org/x/term"
 )
 
 func main() {
@@ -82,11 +83,24 @@ func main() {
 		if err != nil {
 			log.Fatalln(err)
 		}
-		yk := connectForSetup()
+		// Run interactively when no key options were given on the command
+		// line.
+		interactive := term.IsTerminal(int(os.Stdin.Fd()))
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "algorithm", "pin-policy", "touch-policy", "slot", "name", "force":
+				interactive = false
+			}
+		})
+		yk := connectForSetup(interactive)
 		if *resetFlag {
 			runReset(yk)
 		}
+		if interactive {
+			askSetupOptions(yk, opts)
+		}
 		runSetup(yk, opts)
+		yk.Close()
 	case *listFlag:
 		log.SetFlags(0)
 		runList()
@@ -104,24 +118,27 @@ func main() {
 var selectedSerial uint32
 
 func runList() {
-	yk := connectForSetup()
-	defer yk.Close()
-	serial, _ := yk.Serial()
-	keys, err := listSlotKeys(yk, serial)
-	if err != nil {
-		log.Fatalln(err)
+	found := false
+	refs := waitForYubiKeys()
+	for _, r := range refs {
+		keys, err := listSlotKeys(r.yk, r.serial)
+		r.yk.Close()
+		if err != nil {
+			log.Printf("Failed to list keys on YubiKey #%d: %v", r.serial, err)
+			continue
+		}
+		for _, k := range keys {
+			found = true
+			// Details go in comment lines so the output still works as an
+			// authorized_keys file.
+			fmt.Printf("# %s\n", k.describe())
+			fmt.Printf("%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.pub))), k.comment)
+		}
 	}
-	if len(keys) == 0 {
-		log.Fatalln("No SSH keys found on this YubiKey. Run yubikey-agent -setup.")
-	}
-	for _, k := range keys {
-		// Details go in comment lines so the output still works as an
-		// authorized_keys file.
-		fmt.Printf("# %s\n", k.describe())
-		fmt.Printf("%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.pub))), k.comment)
+	if !found {
+		log.Fatalln("No SSH keys found. Run yubikey-agent -setup.")
 	}
 }
-
 func runAgent(socketPath string, releaseAfter, pinCacheTTL time.Duration) {
 	if terminal.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
@@ -185,6 +202,11 @@ type Agent struct {
 	// keys is the list of keys on the connected YubiKey, cached until the
 	// connection is closed.
 	keys []slotKey
+
+	// pinRejected records that the last PIN was rejected, so the next
+	// prompt says so. That also stops pinentry from answering from its
+	// external cache, which may hold the same wrong PIN.
+	pinRejected bool
 
 	// touchNotification is armed by Sign to show a notification if waiting for
 	// more than a few seconds for the touch operation. It is paused and reset
@@ -353,7 +375,54 @@ func (a *Agent) promptPIN() (string, error) {
 		defer a.touchNotification.Reset(5 * time.Second)
 	}
 	r, _ := a.yk.Retries()
-	return getPIN(a.serial, r)
+	problem := ""
+	if a.pinRejected {
+		problem = "The YubiKey rejected the PIN. Enter the current PIN."
+		a.pinRejected = false
+	}
+	// A cap guards against a prompt that keeps returning the same bad
+	// answer without asking (e.g. a cached one).
+	for attempt := 0; ; attempt++ {
+		if attempt == 5 {
+			return "", fmt.Errorf("no valid PIN entered: %s", problem)
+		}
+		pin, err := getPIN(a.serial, r, problem)
+		if err != nil {
+			return "", err
+		}
+		// Check the PIN before sending it, so a typo doesn't cost one of the
+		// few retries.
+		if problem = checkPIN(pin, a.serial); problem == "" {
+			return pin, nil
+		}
+	}
+}
+
+// checkPIN returns why pin can't be a valid PIN, or "" if it may be.
+func checkPIN(pin string, serial uint32) string {
+	switch {
+	case len(pin) >= 6 && len(pin) <= 8:
+		return ""
+	case len(pin) == 44 && strings.HasPrefix(pin, otpSerialPrefix(serial)):
+		// The user touched the YubiKey too early, and it typed an OTP.
+		return "That looks like a YubiKey OTP: the YubiKey was touched while entering the PIN. Enter the PIN, then touch the YubiKey when it blinks."
+	case len(pin) < 6:
+		return "The PIN is too short: it must be 6 to 8 bytes (letters other than A-Z count as several)."
+	default:
+		return "The PIN is too long: it must be 6 to 8 bytes (letters other than A-Z count as several)."
+	}
+}
+
+// otpSerialPrefix returns how a Yubico OTP from the YubiKey with this serial
+// starts: its public ID, which is the serial number in modhex padded to 12
+// characters.
+func otpSerialPrefix(serial uint32) string {
+	const modhex = "cbdefghijklnrtuv"
+	b := []byte("cccc")
+	for i := 7; i >= 0; i-- {
+		b = append(b, modhex[(serial>>(4*i))&0xf])
+	}
+	return string(b)
 }
 
 func (a *Agent) List() ([]*agent.Key, error) {
@@ -498,6 +567,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			if errors.As(err, &authErr) {
 				log.Printf("YubiKey rejected the PIN (%d tries remaining), forgetting it", authErr.Retries)
 				a.forgetPIN()
+				a.pinRejected = true
 			}
 			a.releaseYK()
 		}

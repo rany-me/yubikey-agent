@@ -121,7 +121,7 @@ If an operation fails, the agent forgets the cached PIN. That way, a PIN you cha
 
 ### Key algorithm, slot, and policies
 
-By default `-setup` generates an ECDSA P-256 key in slot 9a. You need the PIN once per session, and you have to touch the key for every login. You can change all of these:
+Run without any of the options below, `-setup` asks for each one interactively. If more than one YubiKey is connected, it also asks which one to use. The defaults are an ECDSA P-256 key in slot 9a (or the next free slot). You need the PIN once per session, and you have to touch the key for every login. You can change all of these:
 
 ```
 yubikey-agent -setup -algorithm ed25519 -pin-policy once -touch-policy cached
