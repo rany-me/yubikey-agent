@@ -5,7 +5,7 @@ provide a yubikey-agent as a package.
 
 Refer to [the README](README.md) for a list of distributions providing packages.
 
-First, install Go and the [`piv-go` dependencies](https://github.com/go-piv/piv-go#installation), build `yubikey-agent` and place it in `$PATH`.
+First, install Go 1.27 or later (needed for the post-quantum `crypto/mldsa` package) and the [`piv-go` dependencies](https://github.com/go-piv/piv-go#installation), build `yubikey-agent` and place it in `$PATH`.
 
 ```text
 $ git clone https://filippo.io/yubikey-agent && cd yubikey-agent

@@ -9,6 +9,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
@@ -197,6 +199,9 @@ type Agent struct {
 	// Listing them in full takes several commands per slot (more on old
 	// firmware), and it would otherwise happen on every reconnection.
 	keyCache map[string]cachedKeys
+	// unusableLogged records the unusable keys, by device ID and slot,
+	// already reported, as clients call List on every connection.
+	unusableLogged map[string]bool
 
 	// releaseAfter is how long the YubiKeys may sit idle before the agent
 	// drops its transactions, letting gpg-agent, ykman and others use them.
@@ -421,6 +426,7 @@ func (a *Agent) Close() error {
 	a.pins = nil
 	a.unused = nil
 	a.keyCache = nil
+	a.unusableLogged = nil
 	return a.releaseAll()
 }
 
@@ -512,6 +518,16 @@ func (a *Agent) List() ([]*agent.Key, error) {
 
 	var out []*agent.Key
 	for _, k := range a.allKeys() {
+		if k.seedErr != nil {
+			if id := k.dev.id + "/" + k.slot.String(); !a.unusableLogged[id] {
+				log.Printf("Not offering the hybrid key in slot %s of YubiKey #%d: %v", k.slot, k.dev.serial, k.seedErr)
+				if a.unusableLogged == nil {
+					a.unusableLogged = make(map[string]bool)
+				}
+				a.unusableLogged[id] = true
+			}
+			continue
+		}
 		out = append(out, &agent.Key{
 			Format:  k.pub.Type(),
 			Blob:    k.pub.Marshal(),
@@ -523,7 +539,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 
 // listKeys lists d's keys, reusing the cached list if the slots hold the
 // same objects and keys as when it was made. Checking that is one command
-// per slot, plus one per occupied slot. Must be called with a.mu held.
+// per slot, plus two per occupied slot. Must be called with a.mu held.
 func (a *Agent) listKeys(d *device) ([]slotKey, error) {
 	objects, oerr := readSlotObjects(d.yk)
 	if c, ok := a.keyCache[d.id]; ok && oerr == nil && equalObjects(c.objects, objects) {
@@ -543,9 +559,10 @@ func (a *Agent) listKeys(d *device) ([]slotKey, error) {
 }
 
 // readSlotObjects returns what listSlotKeys depends on: every slot's
-// certificate object and, for the occupied ones, the public key the YubiKey
-// reports (firmware 5.3+), which catches a key regenerated without changing
-// its certificate.
+// certificate object and, for the occupied ones, the piv-data object and
+// the public key the YubiKey reports (firmware 5.3+). The key catches a key
+// regenerated without changing its certificate, which listSlotKeys would
+// refuse to offer.
 func readSlotObjects(yk *piv.YubiKey) ([][]byte, error) {
 	read := func(id uint32) ([]byte, error) {
 		b, err := yk.ReadObject(id)
@@ -564,11 +581,15 @@ func readSlotObjects(yk *piv.YubiKey) ([][]byte, error) {
 		if cert == nil {
 			continue
 		}
+		data, err := read(slotDataObject(slot))
+		if err != nil {
+			return nil, err
+		}
 		var pub []byte
 		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
 			pub, _ = x509.MarshalPKIXPublicKey(ki.PublicKey)
 		}
-		objects = append(objects, pub)
+		objects = append(objects, data, pub)
 	}
 	return objects, nil
 }
@@ -651,12 +672,12 @@ func (s *agentSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm s
 	return s.a.SignWithFlags(s.pub, data, flags)
 }
 
-func (a *Agent) signer(k deviceKey) (ssh.Signer, error) {
+// keyAuth returns how to provide the PIN for k. With PIN policy "always" the
+// user asked to type the PIN for every signature, so it's not served from
+// the cache, and neither is it when the policy is unknown. A known policy
+// is also passed on so piv-go doesn't need to look it up again.
+func (a *Agent) keyAuth(k deviceKey) piv.KeyAuth {
 	d := k.dev
-	// With PIN policy "always" the user asked to type the PIN for every
-	// signature, so don't serve it from the cache, nor when the policy is
-	// unknown, as it may be "always". A known policy is also passed on so
-	// piv-go doesn't need to look it up again.
 	auth := piv.KeyAuth{
 		PINPrompt: func() (string, error) { return a.getPIN(d) },
 		PINPolicy: k.pinPolicy,
@@ -664,6 +685,12 @@ func (a *Agent) signer(k deviceKey) (ssh.Signer, error) {
 	if k.pinPolicy == piv.PINPolicyAlways || k.pinPolicy == 0 {
 		auth.PINPrompt = func() (string, error) { return a.promptPIN(d) }
 	}
+	return auth
+}
+
+func (a *Agent) signer(k deviceKey) (ssh.Signer, error) {
+	d := k.dev
+	auth := a.keyAuth(k)
 	priv, err := d.yk.PrivateKey(
 		k.slot,
 		k.pub.(ssh.CryptoPublicKey).CryptoPublicKey(),
@@ -695,9 +722,8 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		if !bytes.Equal(k.pub.Marshal(), key.Marshal()) {
 			continue
 		}
-		s, err := a.signer(k)
-		if err != nil {
-			return nil, err
+		if k.seedErr != nil {
+			return nil, fmt.Errorf("hybrid key unusable: %w", k.seedErr)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -720,20 +746,19 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			}
 		}()
 
-		alg := key.Type()
-		switch {
-		case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha256 != 0:
-			alg = ssh.SigAlgoRSASHA2256
-		case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
-			alg = ssh.SigAlgoRSASHA2512
+		var sig *ssh.Signature
+		var err error
+		if k.hybrid != nil {
+			sig, err = a.signHybridKey(k, data)
+		} else {
+			sig, err = a.signClassic(k, key, data, flags)
 		}
-		sig, err := s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
 		if err != nil {
 			// Reset the connection, so the next attempt starts clean. Only
 			// forget the cached PIN if the YubiKey rejected it (e.g. it was
 			// changed with ykman), so the next attempt prompts instead of
-			// burning retries: a cancelled dialog or a timeout say nothing
-			// about the PIN.
+			// burning retries: a cancelled dialog, a missing post-quantum
+			// seed or a timeout say nothing about the PIN.
 			var authErr piv.AuthErr
 			if errors.As(err, &authErr) {
 				log.Printf("YubiKey #%d rejected the PIN (%d tries remaining), forgetting it", k.dev.serial, authErr.Retries)
@@ -748,6 +773,59 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return sig, err
 	}
 	return nil, fmt.Errorf("no private keys match the requested public key")
+}
+
+func (a *Agent) signClassic(k deviceKey, key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	s, err := a.signer(k)
+	if err != nil {
+		return nil, err
+	}
+	alg := key.Type()
+	switch {
+	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha256 != 0:
+		alg = ssh.SigAlgoRSASHA2256
+	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
+		alg = ssh.SigAlgoRSASHA2512
+	}
+	return s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
+}
+
+// signHybridKey produces a composite post-quantum signature: the traditional
+// half on the YubiKey (with the usual PIN and touch), then the ML-DSA half
+// with the seed read from the slot's piv-data object.
+func (a *Agent) signHybridKey(k deviceKey, data []byte) (*ssh.Signature, error) {
+	d := k.dev
+	auth := a.keyAuth(k)
+	priv, err := d.yk.PrivateKey(k.slot, k.hybrid.trad, auth)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare private key: %w", err)
+	}
+	trad, ok := priv.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("unexpected private key type %T", priv)
+	}
+	loadSeed := func() (*mldsa.PrivateKey, error) {
+		// Unsealing reads the PIN-protected Iris object, so it comes after
+		// the traditional signature, which verified the PIN if needed.
+		sk, err := loadHybridKey(d.yk, k.slot, k.hybrid, k.pinPolicy)
+		if errors.Is(err, piv.ErrSecurityStatus) {
+			// The PIN wasn't verified on this connection (e.g. the PIN
+			// policy is unknown).
+			pin, perr := auth.PINPrompt()
+			if perr != nil {
+				return nil, perr
+			}
+			if verr := d.yk.VerifyPIN(pin); verr != nil {
+				return nil, verr
+			}
+			sk, err = loadHybridKey(d.yk, k.slot, k.hybrid, k.pinPolicy)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("loading the post-quantum private key: %w", err)
+		}
+		return sk, nil
+	}
+	return signHybrid(k.hybrid, trad, loadSeed, data)
 }
 
 func showNotification(message string) {

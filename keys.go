@@ -58,15 +58,21 @@ func parseSlot(s string) (piv.Slot, error) {
 type algorithmInfo struct {
 	alg        piv.Algorithm
 	minVersion piv.Version
+	// hybrid is set for post-quantum hybrid algorithms, where alg is the
+	// traditional half generated on the YubiKey.
+	hybrid *hybridAlgorithm
 }
 
 var algorithms = map[string]algorithmInfo{
-	"ed25519":    {piv.AlgorithmEd25519, piv.Version{Major: 5, Minor: 7}},
-	"ecdsa-p256": {piv.AlgorithmEC256, piv.Version{}},
-	"ecdsa-p384": {piv.AlgorithmEC384, piv.Version{Major: 4}},
-	"rsa2048":    {piv.AlgorithmRSA2048, piv.Version{}},
-	"rsa3072":    {piv.AlgorithmRSA3072, piv.Version{Major: 5, Minor: 7}},
-	"rsa4096":    {piv.AlgorithmRSA4096, piv.Version{Major: 5, Minor: 7}},
+	"ed25519":    {piv.AlgorithmEd25519, piv.Version{Major: 5, Minor: 7}, nil},
+	"ecdsa-p256": {piv.AlgorithmEC256, piv.Version{}, nil},
+	"ecdsa-p384": {piv.AlgorithmEC384, piv.Version{Major: 4}, nil},
+	"rsa2048":    {piv.AlgorithmRSA2048, piv.Version{}, nil},
+	"rsa3072":    {piv.AlgorithmRSA3072, piv.Version{Major: 5, Minor: 7}, nil},
+	"rsa4096":    {piv.AlgorithmRSA4096, piv.Version{Major: 5, Minor: 7}, nil},
+
+	"mldsa44-ed25519": {hybridMLDSA44Ed25519.pivAlg, hybridMLDSA44Ed25519.minVersion, hybridMLDSA44Ed25519},
+	"mldsa87-p384":    {hybridMLDSA87P384.pivAlg, hybridMLDSA87P384.minVersion, hybridMLDSA87P384},
 }
 
 func parseAlgorithm(s string) (algorithmInfo, error) {
@@ -77,10 +83,14 @@ func parseAlgorithm(s string) (algorithmInfo, error) {
 		s = "ecdsa-p384"
 	case "rsa":
 		s = "rsa2048"
+	case "ssh-mldsa44-ed25519":
+		s = "mldsa44-ed25519"
+	case "ssh-mldsa87-p384":
+		s = "mldsa87-p384"
 	}
 	a, ok := algorithms[strings.ToLower(s)]
 	if !ok {
-		return algorithmInfo{}, fmt.Errorf("invalid algorithm %q: must be one of ed25519, ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096", s)
+		return algorithmInfo{}, fmt.Errorf("invalid algorithm %q: must be one of ed25519, ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096, mldsa44-ed25519, mldsa87-p384", s)
 	}
 	return a, nil
 }
@@ -170,6 +180,12 @@ type slotKey struct {
 	// pinPolicy and touchPolicy are zero if unknown.
 	pinPolicy   piv.PINPolicy
 	touchPolicy piv.TouchPolicy
+
+	// hybrid is set for post-quantum hybrid keys, in which case pub is the
+	// same composite key. seedErr says why its post-quantum private key
+	// can't be used, if it can't.
+	hybrid  *hybridPublicKey
+	seedErr error
 }
 
 // policies fills in the key's policies, preferring the YubiKey's own metadata
@@ -258,9 +274,24 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 		default:
 			continue
 		}
-		// Ignore certificates with critical extensions we don't understand,
-		// so a key made for another purpose by a newer tool isn't misused.
-		if len(cert.UnhandledCriticalExtensions) > 0 {
+		// A piv-hybrid certificate makes the traditional key one half of a
+		// post-quantum composite key; its extension is critical so that the
+		// traditional key is never used on its own.
+		hybrid, err := hybridFromCertificate(cert)
+		if err != nil {
+			log.Printf("Skipping slot %s: %v", slot, err)
+			continue
+		}
+		// Ignore certificates with other critical extensions we don't
+		// understand, so a key made for another purpose by a newer tool
+		// isn't misused.
+		unknown := 0
+		for _, oid := range cert.UnhandledCriticalExtensions {
+			if !oid.Equal(oidHybridPublicKey) {
+				unknown++
+			}
+		}
+		if unknown > 0 {
 			log.Printf("Skipping slot %s: certificate has unknown critical extensions", slot)
 			continue
 		}
@@ -276,16 +307,26 @@ func listSlotKeys(yk *piv.YubiKey, serial uint32) ([]slotKey, error) {
 				continue
 			}
 		}
-		pk, err := ssh.NewPublicKey(cert.PublicKey)
-		if err != nil {
-			continue // e.g. an unsupported curve
+		if hybrid == nil && hasHybridSeed(yk, slot, cert.PublicKey) {
+			log.Printf("Skipping slot %s: it holds a post-quantum seed for this key, but the certificate lacks the hybrid extension", slot)
+			continue
+		}
+		var pk ssh.PublicKey = hybrid
+		if hybrid == nil {
+			if pk, err = ssh.NewPublicKey(cert.PublicKey); err != nil {
+				continue // e.g. an unsupported curve
+			}
 		}
 		comment := fmt.Sprintf("YubiKey #%d PIV Slot %s", serial, slot)
 		if cn := cert.Subject.CommonName; cn != "" && cn != "SSH key" { // skip the old fixed name
 			comment += " (" + cn + ")"
 		}
-		k := slotKey{slot: slot, pub: pk, comment: comment, cert: cert}
+		k := slotKey{slot: slot, pub: pk, comment: comment, cert: cert, hybrid: hybrid}
 		k.policies(yk, ki, kiErr)
+		if hybrid != nil {
+			// Checked without unsealing.
+			k.seedErr = hybridSeedStatus(yk, slot, hybrid)
+		}
 		keys = append(keys, k)
 	}
 	return keys, nil
@@ -321,6 +362,9 @@ func touchPolicyName(p piv.TouchPolicy) string {
 
 // algorithmName describes the key's algorithm, e.g. "ecdsa-p256".
 func algorithmName(pub ssh.PublicKey) string {
+	if h, ok := pub.(*hybridPublicKey); ok {
+		return strings.TrimPrefix(h.alg.name, "ssh-")
+	}
 	switch k := pub.(ssh.CryptoPublicKey).CryptoPublicKey().(type) {
 	case ed25519.PublicKey:
 		return "ed25519"

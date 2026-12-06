@@ -1,6 +1,6 @@
 module filippo.io/yubikey-agent
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/go-piv/piv-go/v2 v2.6.1-rany.1

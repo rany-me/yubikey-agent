@@ -7,7 +7,7 @@ yubikey-agent is a seamless ssh-agent for YubiKeys.
 * **Compatible.** Provides a public key that works with all services and servers.
 * **Secure.** The key is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key.
 
-Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
+Written in Go (1.27 or later), it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) (through a fork at [github.com/rany-me/piv-go](https://github.com/rany-me/piv-go)) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
 
 ![](https://user-images.githubusercontent.com/1225294/81489747-63a03b00-9247-11ea-923a-b7434bcf7fd1.png)
 
@@ -78,6 +78,16 @@ Install the [`yubikey-agent` port](https://svnweb.freebsd.org/ports/head/securit
 ### Windows
 
 Windows support is currently WIP.
+
+### Building from source
+
+Building yubikey-agent requires Go 1.27 or later, for the `crypto/mldsa`
+package used by post-quantum hybrid keys. On Linux, also install the
+[`piv-go` dependencies](https://github.com/go-piv/piv-go#installation).
+
+```
+go build
+```
 
 ## Advanced topics
 
