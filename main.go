@@ -9,9 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/rand"
-	"crypto/rsa"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,10 +40,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\t\tGenerate a new SSH key on the attached YubiKey.\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\t\tOptions: -algorithm, -pin-policy, -touch-policy, -slot, -name, -force.\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -list\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\t\tPrint the SSH public keys stored on the attached YubiKey.\n")
+		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\t\tRun the agent, listening on the UNIX socket at PATH.\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "All flags:\n")
+		flag.PrintDefaults()
 	}
 
 	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
@@ -53,26 +59,63 @@ func main() {
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
 	releaseAfter := flag.Duration("release-after", 5*time.Second, "agent: release the YubiKey after it has been idle this long, so other applications can use it (0 holds it until SIGHUP)")
 	pinCacheTTL := flag.Duration("pin-cache", 0, "agent: forget the cached PIN after this long (0 keeps it until ssh-add -D)")
+	listFlag := flag.Bool("list", false, "print the SSH public keys stored on the YubiKey")
+	serialFlag := flag.Uint("serial", 0, "use the YubiKey with this serial number (default: the first one found)")
+	algFlag := flag.String("algorithm", "ecdsa-p256", "setup: key algorithm: ed25519 (firmware 5.7+), ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096")
+	pinPolicyFlag := flag.String("pin-policy", "once", "setup: when the PIN is required: never, once (per session), always (every signature)")
+	touchPolicyFlag := flag.String("touch-policy", "always", "setup: when a touch is required: never, always, cached (valid for 15 seconds)")
+	slotFlag := flag.String("slot", "9a", "setup: PIV slot to generate the key in: 9a, 9c, 9d, 9e, or retired slots 82-95")
+	nameFlag := flag.String("name", "", "setup: a name for the key, shown as the SSH key comment")
+	forceFlag := flag.Bool("force", false, "setup: overwrite an existing key in the slot")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
 		flag.Usage()
 		os.Exit(1)
 	}
+	selectedSerial = uint32(*serialFlag)
 
-	if *setupFlag {
+	switch {
+	case *setupFlag:
 		log.SetFlags(0)
+		opts, err := parseSetupOptions(*algFlag, *pinPolicyFlag, *touchPolicyFlag, *slotFlag, *nameFlag, *forceFlag)
+		if err != nil {
+			log.Fatalln(err)
+		}
 		yk := connectForSetup()
 		if *resetFlag {
 			runReset(yk)
 		}
-		runSetup(yk)
-	} else {
+		runSetup(yk, opts)
+	case *listFlag:
+		log.SetFlags(0)
+		runList()
+	default:
 		if *socketPath == "" {
 			flag.Usage()
 			os.Exit(1)
 		}
 		runAgent(*socketPath, *releaseAfter, *pinCacheTTL)
+	}
+}
+
+// selectedSerial, if non-zero, restricts the agent to the YubiKey with that
+// serial number.
+var selectedSerial uint32
+
+func runList() {
+	yk := connectForSetup()
+	defer yk.Close()
+	serial, _ := yk.Serial()
+	keys, err := listSlotKeys(yk, serial)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	if len(keys) == 0 {
+		log.Fatalln("No SSH keys found on this YubiKey. Run yubikey-agent -setup.")
+	}
+	for _, k := range keys {
+		fmt.Printf("%s %s\n", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.pub))), k.comment)
 	}
 }
 
@@ -136,6 +179,10 @@ type Agent struct {
 	pinCachedAt time.Time
 	pinCacheTTL time.Duration
 
+	// keys is the list of keys on the connected YubiKey, cached until the
+	// connection is closed.
+	keys []slotKey
+
 	// touchNotification is armed by Sign to show a notification if waiting for
 	// more than a few seconds for the touch operation. It is paused and reset
 	// by getPIN so it won't fire while waiting for the PIN.
@@ -174,6 +221,7 @@ func (a *Agent) ensureYK() error {
 			return err
 		}
 		a.yk = yk
+		a.keys = nil
 	}
 	return nil
 }
@@ -204,6 +252,7 @@ func (a *Agent) releaseYK() {
 		log.Println("Failed to release YubiKey:", err)
 	}
 	a.yk = nil
+	a.keys = nil
 }
 
 func (a *Agent) forgetPIN() {
@@ -230,13 +279,22 @@ func openYK() (yk *piv.YubiKey, err error) {
 	if len(cards) == 0 {
 		return nil, errors.New("no YubiKey detected")
 	}
-	// TODO: support multiple YubiKeys. For now, select the first one that opens
-	// successfully, to skip any internal unused smart card readers.
+	// TODO: support multiple YubiKeys at once. For now, select the first one
+	// that opens successfully (and matches -serial, if set), to skip any
+	// internal unused smart card readers.
 	for _, card := range cards {
 		yk, err = piv.Open(card)
-		if err == nil {
-			return
+		if err != nil {
+			continue
 		}
+		if selectedSerial == 0 {
+			return yk, nil
+		}
+		if s, serr := yk.Serial(); serr == nil && s == selectedSerial {
+			return yk, nil
+		}
+		yk.Close()
+		yk, err = nil, fmt.Errorf("no YubiKey with serial %d detected", selectedSerial)
 	}
 	return
 }
@@ -265,6 +323,7 @@ func (a *Agent) Close() error {
 	if a.yk != nil {
 		err := a.yk.Close()
 		a.yk = nil
+		a.keys = nil
 		return err
 	}
 	return nil
@@ -277,16 +336,21 @@ func (a *Agent) getPIN() (string, error) {
 		}
 		a.forgetPIN()
 	}
-	if a.touchNotification != nil && a.touchNotification.Stop() {
-		defer a.touchNotification.Reset(5 * time.Second)
-	}
-	r, _ := a.yk.Retries()
-	pin, err := getPIN(a.serial, r)
+	pin, err := a.promptPIN()
 	if err != nil {
 		return "", err
 	}
 	a.pin, a.pinCachedAt = pin, time.Now()
 	return pin, nil
+}
+
+// promptPIN asks the user for the PIN without consulting or filling the cache.
+func (a *Agent) promptPIN() (string, error) {
+	if a.touchNotification != nil && a.touchNotification.Stop() {
+		defer a.touchNotification.Reset(5 * time.Second)
+	}
+	r, _ := a.yk.Retries()
+	return getPIN(a.serial, r)
 }
 
 func (a *Agent) List() ([]*agent.Key, error) {
@@ -297,33 +361,32 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	}
 	defer a.scheduleRelease()
 
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
+	keys, err := a.slotKeys()
 	if err != nil {
 		return nil, err
 	}
-	return []*agent.Key{{
-		Format:  pk.Type(),
-		Blob:    pk.Marshal(),
-		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
-	}}, nil
+	var out []*agent.Key
+	for _, k := range keys {
+		out = append(out, &agent.Key{
+			Format:  k.pub.Type(),
+			Blob:    k.pub.Marshal(),
+			Comment: k.comment,
+		})
+	}
+	return out, nil
 }
 
-func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
-	cert, err := yk.Certificate(slot)
-	if err != nil {
-		return nil, fmt.Errorf("could not get public key: %w", err)
+// slotKeys returns the keys on the YubiKey. Must be called with a.mu held
+// and the YubiKey connected.
+func (a *Agent) slotKeys() ([]slotKey, error) {
+	if a.keys == nil {
+		keys, err := listSlotKeys(a.yk, a.serial)
+		if err != nil {
+			return nil, err
+		}
+		a.keys = keys
 	}
-	switch cert.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
-	default:
-		return nil, fmt.Errorf("unexpected public key type: %T", cert.PublicKey)
-	}
-	pk, err := ssh.NewPublicKey(cert.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to process public key: %w", err)
-	}
-	return pk, nil
+	return a.keys, nil
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {
@@ -334,18 +397,34 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 	}
 	defer a.scheduleRelease()
 
-	return a.signers()
-}
-
-func (a *Agent) signers() ([]ssh.Signer, error) {
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
+	keys, err := a.slotKeys()
 	if err != nil {
 		return nil, err
 	}
+	var signers []ssh.Signer
+	for _, k := range keys {
+		s, err := a.signer(k)
+		if err != nil {
+			return nil, err
+		}
+		signers = append(signers, s)
+	}
+	return signers, nil
+}
+
+func (a *Agent) signer(k slotKey) (ssh.Signer, error) {
+	// With PIN policy "always" the user asked to type the PIN for every
+	// signature, so don't serve it from the cache, nor when the policy is
+	// unknown, as it may be "always". A known policy is also passed on so
+	// piv-go doesn't need to look it up again.
+	auth := piv.KeyAuth{PINPrompt: a.getPIN, PINPolicy: k.pinPolicy}
+	if k.pinPolicy == piv.PINPolicyAlways || k.pinPolicy == 0 {
+		auth.PINPrompt = a.promptPIN
+	}
 	priv, err := a.yk.PrivateKey(
-		piv.SlotAuthentication,
-		pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
-		piv.KeyAuth{PINPrompt: a.getPIN},
+		k.slot,
+		k.pub.(ssh.CryptoPublicKey).CryptoPublicKey(),
+		auth,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare private key: %w", err)
@@ -354,7 +433,7 @@ func (a *Agent) signers() ([]ssh.Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare signer: %w", err)
 	}
-	return []ssh.Signer{s}, nil
+	return s, nil
 }
 
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
@@ -369,13 +448,17 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	}
 	defer a.scheduleRelease()
 
-	signers, err := a.signers()
+	keys, err := a.slotKeys()
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range signers {
-		if !bytes.Equal(s.PublicKey().Marshal(), key.Marshal()) {
+	for _, k := range keys {
+		if !bytes.Equal(k.pub.Marshal(), key.Marshal()) {
 			continue
+		}
+		s, err := a.signer(k)
+		if err != nil {
+			return nil, err
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())

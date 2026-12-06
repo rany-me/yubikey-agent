@@ -119,6 +119,23 @@ ssh-add -D
 
 If an operation fails, the agent forgets the cached PIN. That way, a PIN you changed with another tool won't use up your retries.
 
+### Key algorithm, slot, and policies
+
+By default `-setup` generates an ECDSA P-256 key in slot 9a. You need the PIN once per session, and you have to touch the key for every login. You can change all of these:
+
+```
+yubikey-agent -setup -algorithm ed25519 -pin-policy once -touch-policy cached
+```
+
+* `-algorithm`: `ed25519` (firmware 5.7+), `ecdsa-p256`, `ecdsa-p384`, `rsa2048`, `rsa3072` or `rsa4096` (the last two need firmware 5.7+).
+* `-pin-policy`: `never`, `once` (per session, cached by the agent) or `always` (asked for every signature, never cached).
+* `-touch-policy`: `never`, `always` or `cached` (a touch counts for 15 seconds).
+* `-slot`: `9a`, `9c`, `9d`, `9e` or one of the retired slots `82`–`95`.
+* `-name`: a label stored in the certificate and shown in the key comment. It defaults to `SSH key TAG`, where TAG is the first 4 bytes of the SHA-256 of the public key in hex.
+* `-force`: overwrite a key that is already in the slot.
+
+Running `-setup` again on a YubiKey that is already set up adds another key. It asks for the PIN and unlocks the stored management key, without a reset. The agent offers every key yubikey-agent created, plus anything in slot 9a. Keys made by other tools in other slots are not offered, and neither are keys whose certificate doesn't allow signatures, even in slot 9a, so that no key is used for two protocols. `yubikey-agent -list` prints the public keys. If you have more than one YubiKey, `-serial N` picks one.
+
 ### Changing PIN and PUK
 
 Use YubiKey Manager to change the PIN and PUK.
@@ -147,7 +164,7 @@ If the PUK is also entered incorrectly three times, the key is permanently irrec
 
 `yubikey-agent` only officially supports YubiKeys set up with `yubikey-agent -setup`.
 
-In practice, any PIV token with an RSA or ECDSA P-256 key and certificate in the Authentication slot should work, with any PIN and touch policy. Simply skip the setup step and use `ssh-add -L` to view the public key.
+In practice, any PIV token with an RSA, ECDSA (P-256 or P-384) or Ed25519 key and certificate in the Authentication slot (9a) should work, with any PIN and touch policy. Simply skip the setup step and use `ssh-add -L` to view the public key.
 
 `yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata).
 
