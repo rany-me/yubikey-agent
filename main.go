@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,7 +63,7 @@ func main() {
 	releaseAfter := flag.Duration("release-after", 5*time.Second, "agent: release the YubiKey after it has been idle this long, so other applications can use it (0 holds it until SIGHUP)")
 	pinCacheTTL := flag.Duration("pin-cache", 0, "agent: forget the cached PIN after this long (0 keeps it until ssh-add -D)")
 	listFlag := flag.Bool("list", false, "print the SSH public keys stored on the YubiKey")
-	serialFlag := flag.Uint("serial", 0, "use the YubiKey with this serial number (default: the first one found)")
+	serialFlag := flag.Uint("serial", 0, "only use the YubiKey with this serial number (default: the agent uses all connected YubiKeys, -setup and -list the first one)")
 	algFlag := flag.String("algorithm", "ecdsa-p256", "setup: key algorithm: ed25519 (firmware 5.7+), ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096")
 	pinPolicyFlag := flag.String("pin-policy", "once", "setup: when the PIN is required: never, once (per session), always (every signature)")
 	touchPolicyFlag := flag.String("touch-policy", "always", "setup: when a touch is required: never, always, cached (valid for 15 seconds)")
@@ -183,35 +185,73 @@ func runAgent(socketPath string, releaseAfter, pinCacheTTL time.Duration) {
 }
 
 type Agent struct {
-	mu     sync.Mutex
-	yk     *piv.YubiKey
-	serial uint32
+	mu sync.Mutex
 
-	// releaseAfter is how long the YubiKey may sit idle before the agent drops
-	// its transaction, letting gpg-agent, ykman and others use the key.
+	// devices holds the open YubiKeys, keyed by smart card reader name.
+	devices map[string]*device
+	// unused holds the readers whose YubiKey has no keys to offer. They are
+	// not kept open, so other applications can use them, and not probed
+	// again until they are unplugged, or until SIGHUP or ssh-add -D.
+	unused map[string]bool
+	// keyCache holds each YubiKey's keys, by device ID, across releases.
+	// Listing them in full takes several commands per slot (more on old
+	// firmware), and it would otherwise happen on every reconnection.
+	keyCache map[string]cachedKeys
+
+	// releaseAfter is how long the YubiKeys may sit idle before the agent
+	// drops its transactions, letting gpg-agent, ykman and others use them.
 	releaseAfter time.Duration
 	releaseTimer *time.Timer
 
-	// The PIN is cached in memory so that reconnecting after a release does
-	// not prompt the user again. It is cleared on ssh-add -D, a
-	// failed operation, or after pinCacheTTL (if non-zero).
-	pin         string
-	pinCachedAt time.Time
+	// PINs are cached in memory, by device ID, so that reconnecting after
+	// a release does not prompt the user again. They are cleared on
+	// ssh-add -D, a failed operation, or after pinCacheTTL (if non-zero).
+	pins        map[string]cachedPIN
 	pinCacheTTL time.Duration
 
-	// keys is the list of keys on the connected YubiKey, cached until the
-	// connection is closed.
-	keys []slotKey
-
-	// pinRejected records that the last PIN was rejected, so the next
+	// pinRejected records YubiKeys whose last PIN was rejected, so the next
 	// prompt says so. That also stops pinentry from answering from its
 	// external cache, which may hold the same wrong PIN.
-	pinRejected bool
+	pinRejected map[string]bool
 
 	// touchNotification is armed by Sign to show a notification if waiting for
 	// more than a few seconds for the touch operation. It is paused and reset
-	// by getPIN so it won't fire while waiting for the PIN.
+	// by promptPIN so it won't fire while waiting for the PIN.
 	touchNotification *time.Timer
+}
+
+type cachedKeys struct {
+	// objects are the slot objects the keys were listed from.
+	objects [][]byte
+	keys    []slotKey
+}
+
+type cachedPIN struct {
+	pin      string
+	cachedAt time.Time
+}
+
+// device is an open YubiKey.
+type device struct {
+	yk *piv.YubiKey
+	// serial is cached because requesting it on older firmwares requires
+	// switching application, which drops the PIN cache.
+	serial uint32
+	// id identifies the YubiKey for the key cache: its serial or, if that
+	// can't be read, its reader name.
+	id string
+	// noPINCache is set when the serial can't be read. The reader name
+	// doesn't identify the YubiKey: another one plugged into the same port
+	// would be sent this one's PIN.
+	noPINCache bool
+	// keys is cached until the device is closed.
+	keys []slotKey
+}
+
+// deviceKey is a key together with the YubiKey holding it.
+type deviceKey struct {
+	dev *device
+	slotKey
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -230,31 +270,94 @@ func healthy(yk *piv.YubiKey) bool {
 	return err == nil
 }
 
-func (a *Agent) ensureYK() error {
+// ensureYKs connects to every attached YubiKey (or only the one matching
+// -serial), dropping any that went away. Must be called with a.mu held.
+func (a *Agent) ensureYKs() (err error) {
 	if a.releaseTimer != nil {
 		a.releaseTimer.Stop()
 	}
-	if a.yk == nil || !healthy(a.yk) {
-		if a.yk != nil {
-			log.Println("Reconnecting to the YubiKey...")
-			a.yk.Close()
-		} else {
-			log.Println("Connecting to the YubiKey...")
-		}
-		yk, err := a.connectToYK()
+	// Callers only schedule the release on success. On failure, YubiKeys
+	// still open from earlier must not be held forever.
+	defer func() {
 		if err != nil {
-			return err
+			a.scheduleRelease()
 		}
-		a.yk = yk
-		a.keys = nil
+	}()
+	if a.devices == nil {
+		a.devices = make(map[string]*device)
+	}
+	for card, d := range a.devices {
+		if !healthy(d.yk) {
+			log.Printf("Lost YubiKey #%d, will reconnect...", d.serial)
+			d.yk.Close()
+			delete(a.devices, card)
+		}
+	}
+	cards, err := piv.Cards()
+	if err != nil {
+		return err
+	}
+	present := make(map[string]bool)
+	for _, card := range cards {
+		present[card] = true
+	}
+	for card := range a.unused {
+		if !present[card] {
+			delete(a.unused, card)
+		}
+	}
+	for _, card := range cards {
+		if _, ok := a.devices[card]; ok || a.unused[card] {
+			continue
+		}
+		// Readers that aren't YubiKeys (e.g. internal smart card readers)
+		// fail to open and are skipped.
+		yk, err := piv.Open(card)
+		if isSharingViolation(err) {
+			log.Printf("%s is in use by another application, skipping it", card)
+			continue
+		} else if err != nil {
+			continue
+		}
+		serial, serr := yk.Serial()
+		if selectedSerial != 0 && serial != selectedSerial {
+			yk.Close()
+			continue
+		}
+		d := &device{yk: yk, serial: serial, id: fmt.Sprintf("#%d", serial)}
+		if serr != nil {
+			d.id = card
+			d.noPINCache = true
+		}
+		keys, err := a.listKeys(d)
+		if err == nil && len(keys) == 0 {
+			// Holding it would only lock out other applications.
+			log.Printf("YubiKey #%d has no SSH keys, not using it", serial)
+			yk.Close()
+			if a.unused == nil {
+				a.unused = make(map[string]bool)
+			}
+			a.unused[card] = true
+			continue
+		} else if err == nil {
+			d.keys = keys
+		}
+		log.Printf("Connected to YubiKey #%d", serial)
+		a.devices[card] = d
+	}
+	if len(a.devices) == 0 && len(a.unused) == 0 {
+		if selectedSerial != 0 {
+			return fmt.Errorf("no YubiKey with serial %d detected", selectedSerial)
+		}
+		return errors.New("no YubiKey detected")
 	}
 	return nil
 }
 
-// scheduleRelease arranges for the YubiKey transaction to be dropped once the
-// key has been idle for releaseAfter. Must be called with a.mu held.
+// scheduleRelease arranges for the YubiKey transactions to be dropped once
+// they have been idle for releaseAfter. Must be called with a.mu held.
 func (a *Agent) scheduleRelease() {
-	if a.yk == nil || a.releaseAfter <= 0 {
+	if len(a.devices) == 0 || a.releaseAfter <= 0 {
 		return
 	}
 	if a.releaseTimer != nil {
@@ -263,122 +366,96 @@ func (a *Agent) scheduleRelease() {
 	a.releaseTimer = time.AfterFunc(a.releaseAfter, func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.releaseYK()
+		a.releaseAll()
 	})
 }
 
-// releaseYK closes the YubiKey handle, keeping the cached PIN. Must be called
+// release closes one YubiKey, keeping its cached PIN. Must be called with
+// a.mu held.
+func (a *Agent) release(d *device) error {
+	for card, dd := range a.devices {
+		if dd == d {
+			delete(a.devices, card)
+		}
+	}
+	return d.yk.Close()
+}
+
+// releaseAll closes every YubiKey, keeping the cached PINs. Must be called
 // with a.mu held.
-func (a *Agent) releaseYK() {
-	if a.yk == nil {
-		return
-	}
-	if err := a.yk.Close(); err != nil {
-		log.Println("Failed to release YubiKey:", err)
-	}
-	a.yk = nil
-	a.keys = nil
-}
-
-func (a *Agent) forgetPIN() {
-	a.pin = ""
-	a.pinCachedAt = time.Time{}
-}
-
-func (a *Agent) connectToYK() (*piv.YubiKey, error) {
-	yk, err := openYK()
-	if err != nil {
-		return nil, err
-	}
-	// Cache the serial number locally because requesting it on older firmwares
-	// requires switching application, which drops the PIN cache.
-	a.serial, _ = yk.Serial()
-	return yk, nil
-}
-
-func openYK() (yk *piv.YubiKey, err error) {
-	cards, err := piv.Cards()
-	if err != nil {
-		return nil, err
-	}
-	if len(cards) == 0 {
-		return nil, errors.New("no YubiKey detected")
-	}
-	// TODO: support multiple YubiKeys at once. For now, select the first one
-	// that opens successfully (and matches -serial, if set), to skip any
-	// internal unused smart card readers.
-	for _, card := range cards {
-		yk, err = piv.Open(card)
-		if err != nil {
-			continue
+func (a *Agent) releaseAll() error {
+	var firstErr error
+	for _, d := range a.devices {
+		if err := a.release(d); err != nil {
+			log.Printf("Failed to release YubiKey #%d: %v", d.serial, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
-		if selectedSerial == 0 {
-			return yk, nil
-		}
-		if s, serr := yk.Serial(); serr == nil && s == selectedSerial {
-			return yk, nil
-		}
-		yk.Close()
-		yk, err = nil, fmt.Errorf("no YubiKey with serial %d detected", selectedSerial)
 	}
-	return
+	return firstErr
 }
 
-// Release closes the YubiKey right away but, unlike Close, keeps the cached
-// PIN, so other applications can use the YubiKey without the next signature
-// asking for the PIN again. It is triggered by SIGHUP.
+// Release closes every YubiKey right away and forgets the key lists, so
+// that unused readers are probed again, but unlike Close keeps the cached
+// PINs, so other applications can use the YubiKeys without the next
+// signature asking for the PIN again. It is triggered by SIGHUP.
 func (a *Agent) Release() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.releaseTimer != nil {
 		a.releaseTimer.Stop()
 	}
-	a.releaseYK()
-	return nil
+	a.unused = nil
+	a.keyCache = nil
+	return a.releaseAll()
 }
 
 func (a *Agent) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	log.Println("Dropping YubiKey transaction and cached PIN...")
+	log.Println("Dropping YubiKey transactions and cached PINs...")
 	if a.releaseTimer != nil {
 		a.releaseTimer.Stop()
 	}
-	a.forgetPIN()
-	if a.yk != nil {
-		err := a.yk.Close()
-		a.yk = nil
-		a.keys = nil
-		return err
-	}
-	return nil
+	a.pins = nil
+	a.unused = nil
+	a.keyCache = nil
+	return a.releaseAll()
 }
 
-func (a *Agent) getPIN() (string, error) {
-	if a.pin != "" {
-		if a.pinCacheTTL <= 0 || time.Since(a.pinCachedAt) < a.pinCacheTTL {
-			return a.pin, nil
-		}
-		a.forgetPIN()
+// getPIN returns the cached PIN for d, prompting if there is none.
+func (a *Agent) getPIN(d *device) (string, error) {
+	if d.noPINCache {
+		return a.promptPIN(d)
 	}
-	pin, err := a.promptPIN()
+	if c, ok := a.pins[d.id]; ok {
+		if a.pinCacheTTL <= 0 || time.Since(c.cachedAt) < a.pinCacheTTL {
+			return c.pin, nil
+		}
+		delete(a.pins, d.id)
+	}
+	pin, err := a.promptPIN(d)
 	if err != nil {
 		return "", err
 	}
-	a.pin, a.pinCachedAt = pin, time.Now()
+	if a.pins == nil {
+		a.pins = make(map[string]cachedPIN)
+	}
+	a.pins[d.id] = cachedPIN{pin, time.Now()}
 	return pin, nil
 }
 
-// promptPIN asks the user for the PIN without consulting or filling the cache.
-func (a *Agent) promptPIN() (string, error) {
+// promptPIN asks the user for d's PIN without consulting or filling the cache.
+func (a *Agent) promptPIN(d *device) (string, error) {
 	if a.touchNotification != nil && a.touchNotification.Stop() {
 		defer a.touchNotification.Reset(5 * time.Second)
 	}
-	r, _ := a.yk.Retries()
+	r, _ := d.yk.Retries()
 	problem := ""
-	if a.pinRejected {
+	if a.pinRejected[d.id] {
 		problem = "The YubiKey rejected the PIN. Enter the current PIN."
-		a.pinRejected = false
+		delete(a.pinRejected, d.id)
 	}
 	// A cap guards against a prompt that keeps returning the same bad
 	// answer without asking (e.g. a cached one).
@@ -386,13 +463,13 @@ func (a *Agent) promptPIN() (string, error) {
 		if attempt == 5 {
 			return "", fmt.Errorf("no valid PIN entered: %s", problem)
 		}
-		pin, err := getPIN(a.serial, r, problem)
+		pin, err := getPIN(d.serial, r, problem)
 		if err != nil {
 			return "", err
 		}
 		// Check the PIN before sending it, so a typo doesn't cost one of the
 		// few retries.
-		if problem = checkPIN(pin, a.serial); problem == "" {
+		if problem = checkPIN(pin, d.serial); problem == "" {
 			return pin, nil
 		}
 	}
@@ -428,17 +505,13 @@ func otpSerialPrefix(serial uint32) string {
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
+	if err := a.ensureYKs(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 	defer a.scheduleRelease()
 
-	keys, err := a.slotKeys()
-	if err != nil {
-		return nil, err
-	}
 	var out []*agent.Key
-	for _, k := range keys {
+	for _, k := range a.allKeys() {
 		out = append(out, &agent.Key{
 			Format:  k.pub.Type(),
 			Blob:    k.pub.Marshal(),
@@ -448,52 +521,150 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	return out, nil
 }
 
-// slotKeys returns the keys on the YubiKey. Must be called with a.mu held
-// and the YubiKey connected.
-func (a *Agent) slotKeys() ([]slotKey, error) {
-	if a.keys == nil {
-		keys, err := listSlotKeys(a.yk, a.serial)
+// listKeys lists d's keys, reusing the cached list if the slots hold the
+// same objects and keys as when it was made. Checking that is one command
+// per slot, plus one per occupied slot. Must be called with a.mu held.
+func (a *Agent) listKeys(d *device) ([]slotKey, error) {
+	objects, oerr := readSlotObjects(d.yk)
+	if c, ok := a.keyCache[d.id]; ok && oerr == nil && equalObjects(c.objects, objects) {
+		return c.keys, nil
+	}
+	keys, err := listSlotKeys(d.yk, d.serial)
+	if err != nil {
+		return nil, err
+	}
+	if oerr == nil {
+		if a.keyCache == nil {
+			a.keyCache = make(map[string]cachedKeys)
+		}
+		a.keyCache[d.id] = cachedKeys{objects, keys}
+	}
+	return keys, nil
+}
+
+// readSlotObjects returns what listSlotKeys depends on: every slot's
+// certificate object and, for the occupied ones, the public key the YubiKey
+// reports (firmware 5.3+), which catches a key regenerated without changing
+// its certificate.
+func readSlotObjects(yk *piv.YubiKey) ([][]byte, error) {
+	read := func(id uint32) ([]byte, error) {
+		b, err := yk.ReadObject(id)
+		if errors.Is(err, piv.ErrNotFound) {
+			return nil, nil
+		}
+		return b, err
+	}
+	var objects [][]byte
+	for _, slot := range allSlots {
+		cert, err := read(slot.Object)
 		if err != nil {
 			return nil, err
 		}
-		a.keys = keys
+		objects = append(objects, cert)
+		if cert == nil {
+			continue
+		}
+		var pub []byte
+		if ki, err := yk.KeyInfo(slot); err == nil && ki.PublicKey != nil {
+			pub, _ = x509.MarshalPKIXPublicKey(ki.PublicKey)
+		}
+		objects = append(objects, pub)
 	}
-	return a.keys, nil
+	return objects, nil
+}
+
+func equalObjects(a, b [][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !bytes.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// allKeys returns the keys on every connected YubiKey, ordered by serial.
+// A YubiKey that fails to list is logged and skipped. Must be called with
+// a.mu held.
+func (a *Agent) allKeys() []deviceKey {
+	devs := make([]*device, 0, len(a.devices))
+	for _, d := range a.devices {
+		devs = append(devs, d)
+	}
+	sort.Slice(devs, func(i, j int) bool { return devs[i].serial < devs[j].serial })
+	var out []deviceKey
+	for _, d := range devs {
+		if d.keys == nil {
+			keys, err := a.listKeys(d)
+			if err != nil {
+				log.Printf("Failed to list keys on YubiKey #%d: %v", d.serial, err)
+				continue
+			}
+			d.keys = keys
+		}
+		for _, k := range d.keys {
+			out = append(out, deviceKey{d, k})
+		}
+	}
+	return out
 }
 
 func (a *Agent) Signers() ([]ssh.Signer, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
-	}
-	defer a.scheduleRelease()
-
-	keys, err := a.slotKeys()
+	keys, err := a.List()
 	if err != nil {
 		return nil, err
 	}
 	var signers []ssh.Signer
 	for _, k := range keys {
-		s, err := a.signer(k)
-		if err != nil {
-			return nil, err
-		}
-		signers = append(signers, s)
+		signers = append(signers, &agentSigner{a, k})
 	}
 	return signers, nil
 }
 
-func (a *Agent) signer(k slotKey) (ssh.Signer, error) {
+// agentSigner signs through the Agent, so each signature takes the lock and
+// finds the key on the YubiKeys as connected at that time, rather than
+// using a connection that may since have been released.
+type agentSigner struct {
+	a   *Agent
+	pub ssh.PublicKey
+}
+
+func (s *agentSigner) PublicKey() ssh.PublicKey { return s.pub }
+
+func (s *agentSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.a.SignWithFlags(s.pub, data, 0)
+}
+
+func (s *agentSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	var flags agent.SignatureFlags
+	switch algorithm {
+	case ssh.KeyAlgoRSASHA256:
+		flags = agent.SignatureFlagRsaSha256
+	case ssh.KeyAlgoRSASHA512:
+		flags = agent.SignatureFlagRsaSha512
+	case "", s.pub.Type():
+	default:
+		return nil, fmt.Errorf("unsupported signature algorithm %q for %s", algorithm, s.pub.Type())
+	}
+	return s.a.SignWithFlags(s.pub, data, flags)
+}
+
+func (a *Agent) signer(k deviceKey) (ssh.Signer, error) {
+	d := k.dev
 	// With PIN policy "always" the user asked to type the PIN for every
 	// signature, so don't serve it from the cache, nor when the policy is
 	// unknown, as it may be "always". A known policy is also passed on so
 	// piv-go doesn't need to look it up again.
-	auth := piv.KeyAuth{PINPrompt: a.getPIN, PINPolicy: k.pinPolicy}
-	if k.pinPolicy == piv.PINPolicyAlways || k.pinPolicy == 0 {
-		auth.PINPrompt = a.promptPIN
+	auth := piv.KeyAuth{
+		PINPrompt: func() (string, error) { return a.getPIN(d) },
+		PINPolicy: k.pinPolicy,
 	}
-	priv, err := a.yk.PrivateKey(
+	if k.pinPolicy == piv.PINPolicyAlways || k.pinPolicy == 0 {
+		auth.PINPrompt = func() (string, error) { return a.promptPIN(d) }
+	}
+	priv, err := d.yk.PrivateKey(
 		k.slot,
 		k.pub.(ssh.CryptoPublicKey).CryptoPublicKey(),
 		auth,
@@ -515,16 +686,12 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
+	if err := a.ensureYKs(); err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 	defer a.scheduleRelease()
 
-	keys, err := a.slotKeys()
-	if err != nil {
-		return nil, err
-	}
-	for _, k := range keys {
+	for _, k := range a.allKeys() {
 		if !bytes.Equal(k.pub.Marshal(), key.Marshal()) {
 			continue
 		}
@@ -546,7 +713,11 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 				t.Stop()
 				return
 			}
-			showNotification("Waiting for YubiKey touch...")
+			// A slow operation on a key that never needs a touch isn't
+			// waiting for one.
+			if k.touchPolicy != piv.TouchPolicyNever {
+				showNotification(fmt.Sprintf("Waiting for YubiKey #%d touch...", k.dev.serial))
+			}
 		}()
 
 		alg := key.Type()
@@ -565,11 +736,14 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			// about the PIN.
 			var authErr piv.AuthErr
 			if errors.As(err, &authErr) {
-				log.Printf("YubiKey rejected the PIN (%d tries remaining), forgetting it", authErr.Retries)
-				a.forgetPIN()
-				a.pinRejected = true
+				log.Printf("YubiKey #%d rejected the PIN (%d tries remaining), forgetting it", k.dev.serial, authErr.Retries)
+				delete(a.pins, k.dev.id)
+				if a.pinRejected == nil {
+					a.pinRejected = make(map[string]bool)
+				}
+				a.pinRejected[k.dev.id] = true
 			}
-			a.releaseYK()
+			a.release(k.dev)
 		}
 		return sig, err
 	}
