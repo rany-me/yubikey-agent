@@ -1,4 +1,4 @@
-module filippo.io/yubikey-agent
+module github.com/rany-me/yubikey-agent
 
 go 1.27.0
 

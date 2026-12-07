@@ -1,6 +1,6 @@
 [Unit]
 Description=Seamless ssh-agent for YubiKeys
-Documentation=https://filippo.io/yubikey-agent
+Documentation=https://github.com/rany-me/yubikey-agent
 
 [Service]
 ExecStart=yubikey-agent -l %t/yubikey-agent/yubikey-agent.sock
