@@ -15,11 +15,16 @@ Written in Go (1.27 or later), it's based on [github.com/go-piv/piv-go](https://
 
 ### macOS
 
+This fork isn't in Homebrew itself, but the repository is a tap. It builds from the latest `main`:
+
 ```
-brew install yubikey-agent
-brew services start yubikey-agent
+brew tap rany-me/yubikey-agent https://github.com/rany-me/yubikey-agent
+brew install --HEAD rany-me/yubikey-agent/yubikey-agent
+brew services start rany-me/yubikey-agent/yubikey-agent
 yubikey-agent -setup # generate a new key on the YubiKey
 ```
+
+To update, run `brew upgrade --fetch-HEAD rany-me/yubikey-agent/yubikey-agent`. If you have the upstream `yubikey-agent` formula installed, `brew uninstall yubikey-agent` first.
 
 Then add the following line to your `~/.zshrc` and restart the shell.
 
@@ -29,7 +34,31 @@ export SSH_AUTH_SOCK="$(brew --prefix)/var/run/yubikey-agent.sock"
 
 ### Linux
 
-#### Arch
+#### Homebrew
+
+The same tap works with Homebrew on Linux, and `brew services` runs the agent as a systemd user service. The PC/SC daemon and a graphical `pinentry` come from your distribution, for example on Debian and Ubuntu:
+
+```
+sudo apt install pcscd pinentry-gnome3
+sudo systemctl enable --now pcscd.socket
+
+brew tap rany-me/yubikey-agent https://github.com/rany-me/yubikey-agent
+brew install --HEAD rany-me/yubikey-agent/yubikey-agent
+brew services start rany-me/yubikey-agent/yubikey-agent
+yubikey-agent -setup # generate a new key on the YubiKey
+
+export SSH_AUTH_SOCK="$(brew --prefix)/var/run/yubikey-agent.sock"
+```
+
+#### Other systemd-based Linux systems
+
+Follow [the manual installation instructions](systemd.md).
+
+#### Distribution packages (upstream)
+
+The packages below install [upstream yubikey-agent](https://github.com/FiloSottile/yubikey-agent), without this fork's changes.
+
+##### Arch
 
 On Arch, use [the `yubikey-agent` package](https://aur.archlinux.org/packages/yubikey-agent/) from the AUR.
 
@@ -44,7 +73,7 @@ systemctl --user enable --now yubikey-agent
 export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/yubikey-agent/yubikey-agent.sock"
 ```
 
-#### NixOS / nixpkgs
+##### NixOS / nixpkgs
 
 On NixOS unstable and 20.09 (unreleased at time of writing), you can
 add this to your `/etc/nixos/configuration.nix`:
@@ -64,10 +93,6 @@ nix-env -iA nixpkgs.yubikey-agent
 
 This installs the software but does *not* install a systemd unit.  You
 will have to set up service management manually (see below).
-
-#### Other systemd-based Linux systems
-
-On other systemd-based Linux systems, follow [the manual installation instructions](systemd.md).
 
 Packaging contributions are very welcome.
 

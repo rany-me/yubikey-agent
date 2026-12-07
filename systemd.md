@@ -1,14 +1,12 @@
 # Manual Linux setup with systemd
 
-Note: this is usually only necessary in case your distribution doesn't already
-provide a yubikey-agent as a package.
-
-Refer to [the README](README.md) for a list of distributions providing packages.
+Note: distribution packages install upstream yubikey-agent, so this, or
+[Homebrew](README.md#homebrew), is how to run this fork on Linux.
 
 First, install Go 1.27 or later (needed for the post-quantum `crypto/mldsa` package) and the [`piv-go` dependencies](https://github.com/go-piv/piv-go#installation), build `yubikey-agent` and place it in `$PATH`.
 
 ```text
-$ git clone https://filippo.io/yubikey-agent && cd yubikey-agent
+$ git clone https://github.com/rany-me/yubikey-agent && cd yubikey-agent
 $ go build && sudo cp yubikey-agent /usr/local/bin/
 ```
 
